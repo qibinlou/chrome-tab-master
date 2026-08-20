@@ -1,96 +1,95 @@
-# AGENTS.md -- Tab Out: Setup & Onboarding Guide for Coding Agents
+# Tab Out — Agent Guide
 
-You're installing **Tab Out** for the user. Your job is not just to set it up -- it's to get them excited about using it.
+## Product and scope
 
----
+Tab Out is a local-first Chrome Manifest V3 extension that replaces the new-tab page with a real-preview overview of open tabs.
 
-## Step 0 -- Introduce the product
+- The default experience is a window-aware Tab Exposé: each window has a responsive grid of individual visual tab cards.
+- There are two equivalent entry points: the new-tab override and the toolbar action, which opens or focuses `index.html?source=action` in a normal extension tab.
+- Do not reintroduce domain-grouped cards or bulk hostname-based actions.
+- The product is inspired by the spatial overview of Safari’s tab exposure, not by the supplied screenshot’s colors, typography, composition, or macOS styling.
+- Preserve direct tab actions: focus, close, save for later, active-state indication, duplicate indication, search, keyboard navigation, and Capture all.
+- The codebase is a pure extension: no backend, account, analytics, package manager, build step, or server is required in production.
 
-Before doing anything technical, tell the user what they're about to get:
+This is a repository operating guide for coding agents, not an end-user setup tutorial.
 
-> **Tab Out** replaces your new tab page with a clean dashboard of everything you have open, grouped by domain.
->
-> Here's what makes it great:
-> - **See all your open tabs at a glance** grouped by domain on a grid
-> - **Homepages group** pulls Gmail, X, LinkedIn, YouTube, GitHub homepages into one card for easy cleanup
-> - **Close tabs with style** satisfying swoosh sound + confetti burst
-> - **Duplicate detection** flags when you have the same page open twice
-> - **Click any tab title to jump to it** even across different Chrome windows
-> - **Save for later** bookmark individual tabs to a checklist before closing them
-> - **100% local** no server, no accounts, no data sent anywhere
->
-> It's just a Chrome extension. Setup takes about 1 minute.
+## Architecture
 
----
+- extension/manifest.json — Manifest V3 metadata, screenshot host access, CSP, new-tab override, and service worker.
+- extension/index.html — static app shell.
+- extension/app.js — tab/window query, safe DOM rendering, screenshot preview state, tab actions, saved-tab storage, keyboard behavior, demo fallback, and icon handling.
+- extension/style.css — Linear-inspired dark UI, responsive layout, interaction states, and reduced-motion handling.
+- extension/background.js — toolbar badge count, preview capture/cache lifecycle, Capture all, and control-page opening.
+- extension/icons/ — packaged extension icons.
+- README.md — user-facing product and loading guide.
 
-## Step 1 -- Clone the repo
+Saved tabs use the deferred key in chrome.storage.local. Treat its existing records as untrusted and backwards-compatible data.
 
-```bash
-git clone https://github.com/zarazhangrui/tab-out.git
-cd tab-out
-```
+## Design and interaction
 
----
+Use a restrained Linear-style system:
 
-## Step 2 -- Install the Chrome extension
+- Near-black canvas, neutral elevated surfaces, hairline borders, Inter/system UI type, compact controls, and a single indigo interaction accent.
+- Use signal colors only for local status, never as a page-wide theme.
+- Tab cards must show the latest real captured page screenshot when available, plus title, hostname, index, active state, and direct actions. Never reintroduce fabricated CSS page mockups as a preview fallback.
+- When a screenshot is unavailable, make that state explicit and useful: explain that visiting the tab or Capture all will create it.
+- Keep saved tabs in the right-side rail so the main canvas remains about active tabs.
+- Prefer clear hierarchy and dense-but-breathable information over decorative treatments.
 
-This is the one step that requires manual action from the user. Make it as easy as possible.
+Follow the Emilkowalski Designkit when changing UI or motion:
 
-**First**, print the full path to the `extension/` folder:
-```bash
-echo "Extension folder: $(cd extension && pwd)"
-```
+- Animate only to communicate entry, state, spatial continuity, or completion.
+- Use compositor-friendly transform and opacity; avoid broad transition declarations.
+- Keep frequent actions and keyboard navigation immediate. Use short, interruptible transitions for hover, rail, toast, and close/save feedback.
+- Buttons need subtle press feedback in the scale(0.97) range.
+- Use custom ease-out curves for entering UI; no slow or bouncy decorative motion.
+- Respect prefers-reduced-motion, prefers-reduced-transparency, and higher-contrast preferences.
+- Do not make an action wait on an animation to become usable.
 
-**Then**, copy the `extension/` folder path to their clipboard:
-- macOS: `cd extension && pwd | pbcopy && echo "Path copied to clipboard"`
-- Linux: `cd extension && pwd | xclip -selection clipboard 2>/dev/null || echo "Path: $(pwd)"`
-- Windows: `cd extension && echo %CD% | clip`
+## Privacy and security
 
-**Then**, open the extensions page:
-```bash
-open "chrome://extensions"
-```
+Open tabs and captured previews are sensitive browser data.
 
-**Then**, walk the user through it step by step:
+- Never add telemetry, analytics, accounts, a backend, tracking pixels, remote code, or console logging of browsing data.
+- Build tab-derived UI with DOM APIs and textContent. Do not interpolate tab titles, URLs, or storage values into innerHTML.
+- Validate URLs with URL and allow only http:, https:, and intentional file: flows. Revalidate immediately before focus, save, close, or navigation.
+- Use tab IDs and window IDs as action identities. Do not identify a tab solely by URL or title.
+- Close tabs by exact ID. Do not broaden a close action to a whole hostname unless the product requirement explicitly calls for it.
+- `tabs`, `storage`, and the `<all_urls>` host permission are required. `<all_urls>` is intentionally present so the service worker can call `captureVisibleTab()` when a tab becomes active and run the user-requested Capture all sweep. Do not add `scripting`, `tabCapture`, `debugger`, or `unlimitedStorage` for this feature.
+- Preserve the manifest CSP. Do not add eval, inline executable script, remote JavaScript, object embeds, or relaxed script sources.
+- Store screenshots only in the bounded `chrome.storage.session` `tabPreviews` cache. Entries must match both tab ID and current URL, must be deleted on tab close or URL change, and must not sync or persist across browser restarts.
+- `captureVisibleTab()` only reads the currently active tab of the given window and is limited to two calls per second. Throttle capture work. The explicit Capture all action may temporarily activate each eligible tab; it must restore the previously active tab in every window and show progress.
+- Bunny Fonts is the only font provider. DuckDuckGo may receive a favicon request only for an eligible public hostname. Never send a full URL, path, title, query, localhost, private IP, .local, .internal, .lan, .test, .invalid, or other private host to an external provider.
+- Any new remote resource requires a CSP review and an accurate README disclosure.
 
-> I've copied the extension folder path to your clipboard. Now:
->
-> 1. You should see Chrome's extensions page. In the **top-right corner**, toggle on **Developer mode** (it's a switch).
-> 2. Once Developer mode is on, you'll see a button called **"Load unpacked"** appear in the top-left. Click it.
-> 3. A file picker will open. **Press Cmd+Shift+G** (Mac) or **Ctrl+L** (Windows/Linux) to open the "Go to folder" bar, then **paste** the path I copied (Cmd+V / Ctrl+V) and press Enter.
-> 4. Click **"Select"** or **"Open"** and the extension will install.
->
-> You should see "Tab Out" appear in your extensions list.
+## Implementation conventions
 
-**Also**, open the file browser directly to the extension folder as a fallback:
-- macOS: `open extension/`
-- Linux: `xdg-open extension/`
-- Windows: `explorer extension\\`
+- Keep rendering idempotent: a refresh should reconcile the visible canvas with the current Chrome tab state.
+- Capture the action-clicked tab before opening the control page. Opening a new-tab override first would capture Tab Out instead of the page the user meant to inspect.
+- Exclude browser-internal and Tab Out pages from the visual tab canvas.
+- Preserve the local demo fallback in app.js; it makes static browser QA possible without mocking Chrome APIs.
+- Never let a stale action fail silently. Reconcile state and give concise user feedback.
+- Keep focus states, narrow layouts, empty states, and saved/archive states usable.
+- Update README.md, manifest text, and this guide whenever user-visible behavior, permissions, providers, or privacy boundaries change.
 
----
+## Verification
 
-## Step 3 -- Show them around
+There is no project test runner. For every change:
 
-Once the extension is loaded:
+1. Read git status and preserve unrelated changes.
+2. Run node --check extension/app.js and parse extension/manifest.json.
+3. Use the vercel:agent-browser skill for visual and interaction QA. The local static preview renders demo cards automatically when Chrome APIs are unavailable.
+4. Start the preview with /bin/zsh -lic 'python3 -m http.server 4173 --directory extension'.
+5. Run agent-browser open http://127.0.0.1:4173/, wait for network idle, inspect a snapshot, and capture a full screenshot.
+6. Exercise search, card focus, save-and-close, saved rail, archive, keyboard navigation, and narrow/wide viewport behavior in the demo. Static demo cards intentionally show the unavailable-preview state because Chrome capture APIs are absent.
+7. Load extension/ with a disposable extension browser, visit at least two visibly different web pages, then open Tab Out and verify their data-image screenshots render. Exercise Capture all, inspect progress, and verify the original active tab is restored.
+8. Verify `chrome.action.onClicked` opens or focuses the `?source=action` control-page URL after the source tab is captured. Check for console errors, CSP violations, unexpected third-party requests, and private-host favicon leakage before claiming completion.
 
-> You're all set! Open a **new tab** and you'll see Tab Out.
->
-> Here's how it works:
-> 1. **Your open tabs are grouped by domain** in a grid layout.
-> 2. **Homepages** (Gmail inbox, X home, YouTube, etc.) are in their own group at the top.
-> 3. **Click any tab title** to jump directly to that tab.
-> 4. **Click the X** next to any tab to close just that one (with swoosh + confetti).
-> 5. **Click "Close all N tabs"** on a group to close the whole thing.
-> 6. **Duplicate tabs** are flagged with an amber "(2x)" badge. Click "Close duplicates" to keep one copy.
-> 7. **Save a tab for later** by clicking the bookmark icon before closing it. Saved tabs appear in the sidebar.
->
-> That's it! No server to run, no config files. Everything works right away.
+## Workflow
 
----
-
-## Key Facts
-
-- Tab Out is a pure Chrome extension. No server, no Node.js, no npm.
-- Saved tabs are stored in `chrome.storage.local` (persists across sessions).
-- 100% local. No data is sent to any external service.
-- To update: `cd tab-out && git pull`, then reload the extension in `chrome://extensions`.
+- Run terminal commands through /bin/zsh -lic '...'.
+- Use apply_patch for source edits.
+- Prefer pnpm if a future dependency/tooling need is approved.
+- Keep temporary downloads and disposable browser profiles under the repository’s .tmp/ directory; remove only the exact temporary paths created for the task.
+- Do not install dependencies, commit, publish, deploy, change external services, or use destructive git commands unless explicitly requested.
+- Before handoff, report changed files, verification performed, limitations, and any path that remains unverified.

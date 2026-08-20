@@ -2,7 +2,7 @@
 
 **Keep tabs on your tabs.**
 
-Tab Out is a Chrome extension that replaces your new tab page with a dashboard of everything you have open. Tabs are grouped by domain, with homepages (Gmail, X, LinkedIn, etc.) pulled into their own group. Close tabs with a satisfying swoosh + confetti.
+Tab Out is a Chrome extension that replaces your new tab page with a visual overview of everything you have open. Each card uses a real screenshot of that tab whenever one is available, so similarly titled YouTube, docs, or dashboard tabs are genuinely distinguishable.
 
 No server. No account. No analytics. Just a Chrome extension with privacy-conscious font and favicon providers.
 
@@ -22,14 +22,17 @@ The agent will walk you through it. Takes about 1 minute.
 
 ## Features
 
-- **See all your tabs at a glance** on a clean grid, grouped by domain
-- **Homepages group** pulls Gmail inbox, X home, YouTube, LinkedIn, GitHub homepages into one card
-- **Close tabs with style** with swoosh sound + confetti burst
-- **Duplicate detection** flags when you have the same page open twice, with one-click cleanup
+- **See real tab views** as captured page screenshots, organized by Chrome window
+- **Capture every open tab** with one explicit action; Tab Out briefly cycles through eligible tabs, then restores the active tab in each window
+- **Stay current automatically** previews refresh after you visit a tab or it finishes loading
+- **Open Tab Out from the toolbar** click the extension icon to capture the current page and open/focus a dedicated control-page URL
+- **Switch context quickly** by clicking any card, including tabs in another window
+- **Close or save individual tabs** from the card without losing your place
+- **Duplicate detection** flags identical tabs without hiding the tabs that matter
 - **Click any tab to jump to it** across windows, no new tab opened
 - **Save for later** bookmark tabs to a checklist before closing them
-- **Localhost grouping** shows port numbers next to each tab so you can tell your vibe coding projects apart
-- **Expandable groups** show the first 8 tabs with a clickable "+N more"
+- **Window-aware layout** keeps related workspaces spatially separate
+- **Keyboard navigation** supports search, Escape to clear, and arrow-key movement between cards
 - **Local-first** tab data stays in Chrome; Bunny Fonts and DuckDuckGo may receive normal font/icon requests (private/local hostnames are never sent for favicons)
 - **Pure Chrome extension** no server, no Node.js, no npm, no setup beyond loading the extension
 
@@ -50,24 +53,25 @@ git clone https://github.com/zarazhangrui/tab-out.git
 3. Click **Load unpacked**
 4. Navigate to the `extension/` folder inside the cloned repo and select it
 
-**3. Open a new tab**
+**3. Open Tab Out**
 
-You'll see Tab Out.
+Open a new tab to use the replacement page, or click Tab Out’s pinned toolbar icon to open the same control page in a normal extension tab.
 
 ---
 
 ## How it works
 
 ```
-You open a new tab
-  -> Tab Out shows your open tabs grouped by domain
-  -> Homepages (Gmail, X, etc.) get their own group at the top
-  -> Click any tab title to jump to it
-  -> Close groups you're done with (swoosh + confetti)
-  -> Save tabs for later before closing them
+You open a new tab or click the Tab Out toolbar icon
+  -> Tab Out shows every eligible tab as a visual card, grouped by Chrome window
+  -> Each card displays its latest real page screenshot and capture time
+  -> Click “Capture all” to generate a current screenshot for every eligible open tab
+  -> Click a card to jump to the tab, even in another window
+  -> Save or close a single tab from its card
+  -> Search and move between cards with the keyboard
 ```
 
-Everything runs inside the Chrome extension. There is no backend, account, analytics, or remotely hosted code. Saved tabs are stored in `chrome.storage.local`. The dashboard uses Bunny Fonts for typography and DuckDuckGo's favicon service for public-site icons; those providers may receive their respective resource requests. Local and private hostnames use no remote favicon request.
+Everything runs inside the Chrome extension. There is no backend, account, analytics, or remotely hosted code. Saved tabs are stored in `chrome.storage.local`; screenshot previews are compressed and kept only in `chrome.storage.session`, so they clear on browser restart or extension reload. Tab Out requests Chrome’s `<all_urls>` host access solely to capture the currently visible page after a tab activates and to support the explicit Capture all action. The dashboard uses Bunny Fonts for typography and DuckDuckGo's favicon service for public-site icons; those providers may receive their respective resource requests. Local and private hostnames use no remote favicon request.
 
 ---
 
@@ -76,9 +80,10 @@ Everything runs inside the Chrome extension. There is no backend, account, analy
 | What | How |
 |------|-----|
 | Extension | Chrome Manifest V3 |
-| Storage | chrome.storage.local |
-| Sound | Web Audio API (synthesized, no files) |
-| Animations | CSS transitions + JS confetti particles |
+| Storage | `chrome.storage.local` for saved tabs; bounded `chrome.storage.session` cache for screenshots |
+| Visual overview | Real JPEG screenshots from Chrome’s `captureVisibleTab()` API |
+| Toolbar action | Captures the current page, then opens/focuses `index.html?source=action` |
+| Animations | CSS transitions with reduced-motion support |
 
 ---
 

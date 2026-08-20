@@ -1,33 +1,43 @@
-/* ================================================================
-   Tab Out — Dashboard App (Pure Extension Edition)
-
-   This file is the brain of the dashboard. Now that the dashboard
-   IS the extension page (not inside an iframe), it can call
-   chrome.tabs and chrome.storage directly — no postMessage bridge needed.
-
-   What this file does:
-   1. Reads open browser tabs directly via chrome.tabs.query()
-   2. Groups tabs by domain with a landing pages category
-   3. Renders domain cards, banners, and stats
-   4. Handles all user actions (close tabs, save for later, focus tab)
-   5. Stores "Saved for Later" tabs in chrome.storage.local (no server)
-   ================================================================ */
-
 'use strict';
 
-/* ----------------------------------------------------------------
-   PRIVACY + SECURITY BOUNDARIES
+/*
+ * Tab titles and URLs come from Chrome, so they are treated as untrusted.
+ * The UI is built with DOM APIs and URLs are validated before every action.
+ */
 
-   Tab URLs and titles come from Chrome or extension storage, so treat
-   them as untrusted data before putting them in the DOM or navigating.
-   ---------------------------------------------------------------- */
-
+const HAS_EXTENSION_APIS = typeof chrome !== 'undefined' && !!chrome.tabs && !!chrome.storage;
+const DEMO_MODE = !HAS_EXTENSION_APIS;
 const ALLOWED_TAB_PROTOCOLS = new Set(['http:', 'https:', 'file:']);
 const MAX_SAVED_TITLE_LENGTH = 500;
+const REFRESH_DEBOUNCE_MS = 120;
+
+const state = {
+  tabs: [],
+  saved: [],
+  currentWindowId: null,
+  query: '',
+  savedOpen: false,
+  archiveOpen: false,
+  demoSaved: [],
+  previews: {},
+  captureProgress: null,
+};
+
+const DEMO_TABS = [
+  { id: 101, windowId: 1, index: 0, active: false, url: 'https://linear.app/acme/issue/ENG-182', title: 'ENG-182 Polish workspace navigation · Linear' },
+  { id: 102, windowId: 1, index: 1, active: true, url: 'https://www.figma.com/design/tab-out/overview', title: 'Tab Out visual overview · Figma' },
+  { id: 103, windowId: 1, index: 2, active: false, url: 'https://vercel.com/acme/tab-out/deployments', title: 'Deployments – Tab Out · Vercel' },
+  { id: 104, windowId: 1, index: 3, active: false, url: 'https://github.com/zarazhangrui/tab-out/pull/42', title: 'feat: visual tab canvas · Pull Request #42' },
+  { id: 105, windowId: 1, index: 4, active: false, url: 'https://developer.chrome.com/docs/extensions/', title: 'Chrome Extensions documentation' },
+  { id: 201, windowId: 2, index: 0, active: true, url: 'https://www.notion.so/acme/weekly-planning', title: 'Weekly planning' },
+  { id: 202, windowId: 2, index: 1, active: false, url: 'https://calendar.google.com/calendar/u/0/r/week', title: 'Week of August 20, 2026' },
+  { id: 203, windowId: 2, index: 2, active: false, url: 'https://docs.google.com/document/d/strategy-brief', title: 'Product strategy brief' },
+  { id: 301, windowId: 3, index: 0, active: true, url: 'http://localhost:3000', title: 'Tab Out local preview' },
+  { id: 302, windowId: 3, index: 1, active: false, url: 'https://github.com/zarazhangrui/tab-out/pull/42', title: 'feat: visual tab canvas · Pull Request #42' },
+];
 
 function parseAllowedTabUrl(value) {
   if (typeof value !== 'string' || value.length === 0) return null;
-
   try {
     const parsed = new URL(value);
     return ALLOWED_TAB_PROTOCOLS.has(parsed.protocol) ? parsed : null;
@@ -36,47 +46,49 @@ function parseAllowedTabUrl(value) {
   }
 }
 
-function normalizeSavedTab(value) {
-  if (!value || typeof value !== 'object') return null;
-
-  const parsedUrl = parseAllowedTabUrl(value.url);
-  if (!parsedUrl) return null;
-
-  const title = typeof value.title === 'string'
-    ? value.title.slice(0, MAX_SAVED_TITLE_LENGTH)
-    : parsedUrl.toString();
-
-  return {
-    id: typeof value.id === 'string' || typeof value.id === 'number'
-      ? String(value.id)
-      : '',
-    url: parsedUrl.toString(),
-    title,
-    savedAt: typeof value.savedAt === 'string' ? value.savedAt : '',
-    completed: value.completed === true,
-    dismissed: value.dismissed === true,
-    ...(typeof value.completedAt === 'string' ? { completedAt: value.completedAt } : {}),
-  };
+function hashString(value) {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = ((hash << 5) - hash) + value.charCodeAt(index);
+    hash |= 0;
+  }
+  return Math.abs(hash);
 }
 
-function createSavedTabId() {
+function makeSavedId() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+}
+
+function normalizeSavedTab(value) {
+  if (!value || typeof value !== 'object') return null;
+  const parsed = parseAllowedTabUrl(value.url);
+  if (!parsed) return null;
+  return {
+    id: typeof value.id === 'string' || typeof value.id === 'number'
+      ? String(value.id)
+      : 'legacy-' + hashString(parsed.toString()),
+    url: parsed.toString(),
+    title: typeof value.title === 'string'
+      ? value.title.slice(0, MAX_SAVED_TITLE_LENGTH)
+      : parsed.toString(),
+    savedAt: typeof value.savedAt === 'string' ? value.savedAt : new Date().toISOString(),
+    completed: value.completed === true,
+    dismissed: value.dismissed === true,
+    completedAt: typeof value.completedAt === 'string' ? value.completedAt : '',
+  };
 }
 
 function isPrivateOrLocalHostname(hostname) {
-  const host = (hostname || '').toLowerCase().replace(/\.$/, '');
+  const host = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
       host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.test') || host.endsWith('.invalid')) {
     return true;
   }
-
-  // Avoid sending RFC 1918, loopback, link-local, and documentation IPv4 hosts
-  // to a third-party favicon service.
   const octets = host.split('.').map(Number);
-  if (octets.length === 4 && octets.every(Number.isInteger) && octets.every(n => n >= 0 && n <= 255)) {
+  if (octets.length === 4 && octets.every(Number.isInteger) && octets.every(number => number >= 0 && number <= 255)) {
     return octets[0] === 10 || octets[0] === 127 ||
       (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
       (octets[0] === 192 && octets[1] === 168) ||
@@ -85,1577 +97,670 @@ function isPrivateOrLocalHostname(hostname) {
       (octets[0] === 198 && octets[1] === 51 && octets[2] === 100) ||
       (octets[0] === 203 && octets[1] === 0 && octets[2] === 113);
   }
-
   return host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:');
 }
 
-function getFaviconUrl(value) {
-  const parsed = parseAllowedTabUrl(value);
-  if (!parsed || !['http:', 'https:'].includes(parsed.protocol) ||
-      isPrivateOrLocalHostname(parsed.hostname)) {
+function faviconUrlFor(url) {
+  if (DEMO_MODE) return '';
+  const parsed = parseAllowedTabUrl(url);
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || isPrivateOrLocalHostname(parsed.hostname)) {
     return '';
   }
-
-  // DuckDuckGo receives only a public hostname, never the full tab URL.
-  return `https://icons.duckduckgo.com/ip3/${encodeURIComponent(parsed.hostname)}.ico`;
+  return 'https://icons.duckduckgo.com/ip3/' + encodeURIComponent(parsed.hostname) + '.ico';
 }
 
-function addFavicon(parent, value, className = 'chip-favicon') {
-  const faviconUrl = getFaviconUrl(value);
-  if (!faviconUrl) return;
-
-  const image = document.createElement('img');
-  image.className = className;
-  image.alt = '';
-  image.loading = 'lazy';
-  image.referrerPolicy = 'no-referrer';
-  image.src = faviconUrl;
-  image.addEventListener('error', () => image.remove(), { once: true });
-  parent.appendChild(image);
+function displayDomain(url) {
+  const parsed = parseAllowedTabUrl(url);
+  if (!parsed) return 'Unavailable';
+  if (parsed.protocol === 'file:') return 'Local file';
+  return parsed.hostname.replace(/^www\./, '') || parsed.protocol.replace(':', '');
 }
 
-function appendText(parent, className, value) {
-  const element = document.createElement('span');
+function initialFor(tab) {
+  return displayDomain(tab.url).charAt(0).toUpperCase() || '•';
+}
+
+function timeAgo(value) {
+  const elapsed = Date.now() - new Date(value).getTime();
+  if (!Number.isFinite(elapsed) || elapsed < 0) return 'just now';
+  const minutes = Math.floor(elapsed / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return minutes + 'm ago';
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + 'h ago';
+  return Math.floor(hours / 24) + 'd ago';
+}
+
+function normalizePreviewStore(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const previews = {};
+  Object.entries(value).forEach(([tabId, preview]) => {
+    if (!/^[0-9]+$/.test(tabId) || !preview || typeof preview !== 'object') return;
+    if (typeof preview.url !== 'string' || typeof preview.dataUrl !== 'string' || typeof preview.capturedAt !== 'number') return;
+    if (!preview.dataUrl.startsWith('data:image/')) return;
+    previews[tabId] = { url: preview.url, dataUrl: preview.dataUrl, capturedAt: preview.capturedAt };
+  });
+  return previews;
+}
+
+function previewForTab(tab) {
+  const preview = state.previews[String(tab.id)];
+  return preview && preview.url === tab.url ? preview : null;
+}
+
+function createSvgIcon(name) {
+  const paths = {
+    search: 'm21 21-4.35-4.35m1.35-5.15a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0Z',
+    bookmark: 'M17.5 3.5H6.5a1 1 0 0 0-1 1v16l6.5-3.5 6.5 3.5v-16a1 1 0 0 0-1-1Z',
+    refresh: 'M20 11a8 8 0 0 0-14.9-4M4 5v4h4m-4 4a8 8 0 0 0 14.9 4M20 19v-4h-4',
+    close: 'm7 7 10 10M17 7 7 17',
+    layers: 'm12 3 8 4.5-8 4.5-8-4.5L12 3Zm-8 9 8 4.5 8-4.5M4 15.5 12 20l8-4.5',
+    archive: 'M4 5.5h16v3H4v-3Zm1 4h14v10H5v-10Zm5 3h4',
+    camera: 'M4.5 7.5h3l1.5-2h6l1.5 2h3A1.5 1.5 0 0 1 21.5 9v9.5A1.5 1.5 0 0 1 20 20H4A1.5 1.5 0 0 1 2.5 18.5V9A1.5 1.5 0 0 1 4 7.5Zm7.5 9.5a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z',
+    chevron: 'm7 10 5 5 5-5',
+    check: 'm5 12 4.2 4.2L19 6.5',
+    window: 'M4.5 5.5h15v13h-15v-13Zm0 3h15',
+  };
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', paths[name] || paths.layers);
+  svg.appendChild(path);
+  return svg;
+}
+
+function hydrateIcons(root = document) {
+  root.querySelectorAll('[data-icon]').forEach(element => {
+    if (element.childElementCount === 0) element.appendChild(createSvgIcon(element.dataset.icon));
+  });
+}
+
+function appendText(parent, className, value, tagName = 'span') {
+  const element = document.createElement(tagName);
   if (className) element.className = className;
   element.textContent = value == null ? '' : String(value);
   parent.appendChild(element);
   return element;
 }
 
-function makeIcon(name, strokeWidth = 2) {
-  const paths = {
-    tabs: 'M3 8.25V18a2.25 2.25 0 0 0 2.25 2.25h13.5A2.25 2.25 0 0 0 21 18V8.25m-18 0V6a2.25 2.25 0 0 1 2.25-2.25h13.5A2.25 2.25 0 0 1 21 6v2.25m-18 0h18',
-    close: 'M6 18 18 6M6 6l12 12',
-    archive: 'M20.25 7.5l-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m6 4.125l2.25 2.25m0 0l2.25 2.25M12 13.875l2.25-2.25M12 13.875l-2.25 2.25M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z',
-    focus: 'm4.5 19.5 15-15m0 0H8.25m11.25 0v11.25',
-    bookmark: 'M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z',
-    check: 'm4.5 12.75 6 6 9-13.5',
-  };
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('stroke-width', String(strokeWidth));
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('stroke-linecap', 'round');
-  path.setAttribute('stroke-linejoin', 'round');
-  path.setAttribute('d', paths[name] || '');
-  svg.appendChild(path);
-  return svg;
-}
-
-function makeButton(className, action, label, iconName, strokeWidth = 2) {
+function createActionButton(options) {
   const button = document.createElement('button');
-  button.className = className;
   button.type = 'button';
-  button.dataset.action = action;
-  button.title = label;
-  if (iconName) button.appendChild(makeIcon(iconName, strokeWidth));
+  button.className = options.className || 'card-action';
+  button.dataset.action = options.action;
+  if (options.tabId != null) button.dataset.tabId = String(options.tabId);
+  if (options.savedId != null) button.dataset.savedId = String(options.savedId);
+  button.setAttribute('aria-label', options.label);
+  button.title = options.label;
+  button.appendChild(createSvgIcon(options.icon));
   return button;
 }
 
-
-/* ----------------------------------------------------------------
-   CHROME TABS — Direct API Access
-
-   Since this page IS the extension's new tab page, it has full
-   access to chrome.tabs and chrome.storage. No middleman needed.
-   ---------------------------------------------------------------- */
-
-// All open tabs — populated by fetchOpenTabs()
-let openTabs = [];
-
-/**
- * fetchOpenTabs()
- *
- * Reads all currently open browser tabs directly from Chrome.
- * Sets the extensionId flag so we can identify Tab Out's own pages.
- */
-async function fetchOpenTabs() {
-  try {
-    const extensionId = chrome.runtime.id;
-    // The new URL for this page is now index.html (not newtab.html)
-    const newtabUrl = `chrome-extension://${extensionId}/index.html`;
-
-    const tabs = await chrome.tabs.query({});
-    openTabs = tabs.map(t => ({
-      id:       t.id,
-      url:      t.url,
-      title:    t.title,
-      windowId: t.windowId,
-      active:   t.active,
-      // Flag Tab Out's own pages so we can detect duplicate new tabs
-      isTabOut: t.url === newtabUrl || t.url === 'chrome://newtab/',
-    }));
-  } catch {
-    // chrome.tabs API unavailable (shouldn't happen in an extension page)
-    openTabs = [];
+function createSiteMark(tab, className) {
+  const mark = document.createElement('span');
+  mark.className = className || 'site-mark';
+  appendText(mark, 'site-monogram', initialFor(tab));
+  const faviconUrl = faviconUrlFor(tab.url);
+  if (faviconUrl) {
+    const image = document.createElement('img');
+    image.className = 'site-favicon';
+    image.alt = '';
+    image.loading = 'lazy';
+    image.referrerPolicy = 'no-referrer';
+    image.src = faviconUrl;
+    image.addEventListener('load', () => mark.classList.add('has-favicon'), { once: true });
+    image.addEventListener('error', () => image.remove(), { once: true });
+    mark.appendChild(image);
   }
+  return mark;
 }
 
-/**
- * closeTabsByUrls(urls)
- *
- * Closes all open tabs whose hostname matches any of the given URLs.
- * After closing, re-fetches the tab list to keep our state accurate.
- *
- * Special case: file:// URLs are matched exactly (they have no hostname).
- */
-async function closeTabsByUrls(urls) {
-  if (!urls || urls.length === 0) return;
+function isTabOutPage(tab) {
+  return HAS_EXTENSION_APIS && typeof tab.url === 'string' && tab.url.startsWith(chrome.runtime.getURL('index.html'));
+}
 
-  // Separate file:// URLs (exact match) from regular URLs (hostname match)
-  const targetHostnames = [];
-  const exactUrls = new Set();
+function normalizeTab(tab) {
+  const parsed = parseAllowedTabUrl(tab.url);
+  if (!parsed || isTabOutPage(tab)) return null;
+  return {
+    id: tab.id,
+    index: Number.isInteger(tab.index) ? tab.index : 0,
+    windowId: tab.windowId,
+    active: tab.active === true,
+    url: parsed.toString(),
+    title: typeof tab.title === 'string' && tab.title.trim()
+      ? tab.title.trim().slice(0, MAX_SAVED_TITLE_LENGTH)
+      : displayDomain(parsed.toString()),
+  };
+}
 
-  for (const u of urls) {
-    const parsed = parseAllowedTabUrl(u);
-    if (!parsed) continue;
-    if (parsed.protocol === 'file:') exactUrls.add(parsed.toString());
-    else if (parsed.hostname) targetHostnames.push(parsed.hostname);
+async function readSavedTabs() {
+  if (DEMO_MODE) return state.demoSaved.map(item => ({ ...item }));
+  const result = await chrome.storage.local.get('deferred');
+  const deferred = Array.isArray(result.deferred) ? result.deferred : [];
+  return deferred.map(normalizeSavedTab).filter(Boolean);
+}
+
+async function writeSavedTabs(items) {
+  if (DEMO_MODE) {
+    state.demoSaved = items.map(item => ({ ...item }));
+    return;
   }
-
-  const allTabs = await chrome.tabs.query({});
-  const toClose = allTabs
-    .filter(tab => {
-      const tabUrl = tab.url || '';
-      const parsed = parseAllowedTabUrl(tabUrl);
-      if (!parsed) return false;
-      if (parsed.protocol === 'file:' && exactUrls.has(parsed.toString())) return true;
-      return parsed.hostname && targetHostnames.includes(parsed.hostname);
-    })
-    .map(tab => tab.id);
-
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
+  await chrome.storage.local.set({ deferred: items });
 }
 
-/**
- * closeTabsExact(urls)
- *
- * Closes tabs by exact URL match (not hostname). Used for landing pages
- * so closing "Gmail inbox" doesn't also close individual email threads.
- */
-async function closeTabsExact(urls) {
-  if (!urls || urls.length === 0) return;
-  const urlSet = new Set(urls.map(parseAllowedTabUrl).filter(Boolean).map(url => url.toString()));
-  const allTabs = await chrome.tabs.query({});
-  const toClose = allTabs.filter(t => urlSet.has(parseAllowedTabUrl(t.url)?.toString())).map(t => t.id);
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-/**
- * focusTab(url)
- *
- * Switches Chrome to the tab with the given URL (exact match first,
- * then hostname fallback). Also brings the window to the front.
- */
-async function focusTab(url) {
-  const parsedUrl = parseAllowedTabUrl(url);
-  if (!parsedUrl) return;
-  const safeUrl = parsedUrl.toString();
-  const allTabs = await chrome.tabs.query({});
-  const currentWindow = await chrome.windows.getCurrent();
-
-  // Try exact URL match first
-  let matches = allTabs.filter(t => t.url === safeUrl);
-
-  // Fall back to hostname match
-  if (matches.length === 0) {
-    try {
-      const targetHost = parsedUrl.hostname;
-      matches = allTabs.filter(t => {
-        try { return new URL(t.url).hostname === targetHost; }
-        catch { return false; }
-      });
-    } catch {}
-  }
-
-  if (matches.length === 0) return;
-
-  // Prefer a match in a different window so it actually switches windows
-  const match = matches.find(t => t.windowId !== currentWindow.id) || matches[0];
-  await chrome.tabs.update(match.id, { active: true });
-  await chrome.windows.update(match.windowId, { focused: true });
-}
-
-/**
- * closeDuplicateTabs(urls, keepOne)
- *
- * Closes duplicate tabs for the given list of URLs.
- * keepOne=true → keep one copy of each, close the rest.
- * keepOne=false → close all copies.
- */
-async function closeDuplicateTabs(urls, keepOne = true) {
-  const allTabs = await chrome.tabs.query({});
-  const toClose = [];
-
-  for (const url of urls) {
-    const safeUrl = parseAllowedTabUrl(url)?.toString();
-    if (!safeUrl) continue;
-    const matching = allTabs.filter(t => t.url === safeUrl);
-    if (keepOne) {
-      const keep = matching.find(t => t.active) || matching[0];
-      for (const tab of matching) {
-        if (tab.id !== keep.id) toClose.push(tab.id);
-      }
-    } else {
-      for (const tab of matching) toClose.push(tab.id);
-    }
-  }
-
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-/**
- * closeTabOutDupes()
- *
- * Closes all duplicate Tab Out new-tab pages except the current one.
- */
-async function closeTabOutDupes() {
-  const extensionId = chrome.runtime.id;
-  const newtabUrl = `chrome-extension://${extensionId}/index.html`;
-
-  const allTabs = await chrome.tabs.query({});
-  const currentWindow = await chrome.windows.getCurrent();
-  const tabOutTabs = allTabs.filter(t =>
-    t.url === newtabUrl || t.url === 'chrome://newtab/'
-  );
-
-  if (tabOutTabs.length <= 1) return;
-
-  // Keep the active Tab Out tab in the CURRENT window — that's the one the
-  // user is looking at right now. Falls back to any active one, then the first.
-  const keep =
-    tabOutTabs.find(t => t.active && t.windowId === currentWindow.id) ||
-    tabOutTabs.find(t => t.active) ||
-    tabOutTabs[0];
-  const toClose = tabOutTabs.filter(t => t.id !== keep.id).map(t => t.id);
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-
-/* ----------------------------------------------------------------
-   SAVED FOR LATER — chrome.storage.local
-
-   Replaces the old server-side SQLite + REST API with Chrome's
-   built-in key-value storage. Data persists across browser sessions
-   and doesn't require a running server.
-
-   Data shape stored under the "deferred" key:
-   [
-     {
-       id: "1712345678901",          // timestamp-based unique ID
-       url: "https://example.com",
-       title: "Example Page",
-       savedAt: "2026-04-04T10:00:00.000Z",  // ISO date string
-       completed: false,             // true = checked off (archived)
-       dismissed: false              // true = dismissed without reading
-     },
-     ...
-   ]
-   ---------------------------------------------------------------- */
-
-/**
- * saveTabForLater(tab)
- *
- * Saves a single tab to the "Saved for Later" list in chrome.storage.local.
- * @param {{ url: string, title: string }} tab
- */
-async function saveTabForLater(tab) {
-  const parsedUrl = parseAllowedTabUrl(tab && tab.url);
-  if (!parsedUrl) throw new Error('Unsupported tab URL');
-
-  const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const savedTab = {
-    id:        createSavedTabId(),
-    url:       parsedUrl.toString(),
-    title:     typeof tab.title === 'string'
-      ? tab.title.slice(0, MAX_SAVED_TITLE_LENGTH)
-      : parsedUrl.toString(),
-    savedAt:   new Date().toISOString(),
+async function saveForLater(tab) {
+  const parsed = parseAllowedTabUrl(tab && tab.url);
+  if (!parsed) throw new Error('Unsupported tab URL');
+  const saved = await readSavedTabs();
+  if (saved.some(item => item.url === parsed.toString() && !item.dismissed && !item.completed)) return false;
+  saved.unshift({
+    id: makeSavedId(),
+    url: parsed.toString(),
+    title: typeof tab.title === 'string' ? tab.title.slice(0, MAX_SAVED_TITLE_LENGTH) : parsed.toString(),
+    savedAt: new Date().toISOString(),
     completed: false,
     dismissed: false,
-  };
-  const existing = Array.isArray(deferred)
-    ? deferred.map(normalizeSavedTab).filter(Boolean)
-    : [];
-  await chrome.storage.local.set({ deferred: [...existing, savedTab] });
-}
-
-/**
- * getSavedTabs()
- *
- * Returns all saved tabs from chrome.storage.local.
- * Filters out dismissed items (those are gone for good).
- * Splits into active (not completed) and archived (completed).
- */
-async function getSavedTabs() {
-  const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const visible = (Array.isArray(deferred) ? deferred : [])
-    .map(normalizeSavedTab)
-    .filter(Boolean)
-    .filter(t => !t.dismissed);
-  return {
-    active:   visible.filter(t => !t.completed),
-    archived: visible.filter(t => t.completed),
-  };
-}
-
-/**
- * checkOffSavedTab(id)
- *
- * Marks a saved tab as completed (checked off). It moves to the archive.
- */
-async function checkOffSavedTab(id) {
-  const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const tab = Array.isArray(deferred) && deferred.find(t => String(t.id) === String(id));
-  if (tab) {
-    tab.completed = true;
-    tab.completedAt = new Date().toISOString();
-    await chrome.storage.local.set({ deferred });
-  }
-}
-
-/**
- * dismissSavedTab(id)
- *
- * Marks a saved tab as dismissed (removed from all lists).
- */
-async function dismissSavedTab(id) {
-  const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const tab = Array.isArray(deferred) && deferred.find(t => String(t.id) === String(id));
-  if (tab) {
-    tab.dismissed = true;
-    await chrome.storage.local.set({ deferred });
-  }
-}
-
-
-/* ----------------------------------------------------------------
-   UI HELPERS
-   ---------------------------------------------------------------- */
-
-/**
- * playCloseSound()
- *
- * Plays a clean "swoosh" sound when tabs are closed.
- * Built entirely with the Web Audio API — no sound files needed.
- * A filtered noise sweep that descends in pitch, like air moving.
- */
-function playCloseSound() {
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const t = ctx.currentTime;
-
-    // Swoosh: shaped white noise through a sweeping bandpass filter
-    const duration = 0.25;
-    const buffer = ctx.createBuffer(1, ctx.sampleRate * duration, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-
-    // Generate noise with a natural envelope (quick attack, smooth decay)
-    for (let i = 0; i < data.length; i++) {
-      const pos = i / data.length;
-      // Envelope: ramps up fast in first 10%, then fades out smoothly
-      const env = pos < 0.1 ? pos / 0.1 : Math.pow(1 - (pos - 0.1) / 0.9, 1.5);
-      data[i] = (Math.random() * 2 - 1) * env;
-    }
-
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-
-    // Bandpass filter sweeps from high to low — creates the "swoosh" character
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.Q.value = 2.0;
-    filter.frequency.setValueAtTime(4000, t);
-    filter.frequency.exponentialRampToValueAtTime(400, t + duration);
-
-    // Volume
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.15, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
-
-    source.connect(filter).connect(gain).connect(ctx.destination);
-    source.start(t);
-
-    setTimeout(() => ctx.close(), 500);
-  } catch {
-    // Audio not supported — fail silently
-  }
-}
-
-/**
- * shootConfetti(x, y)
- *
- * Shoots a burst of colorful confetti particles from the given screen
- * coordinates (typically the center of a card being closed).
- * Pure CSS + JS, no libraries.
- */
-function shootConfetti(x, y) {
-  const colors = [
-    '#c8713a', // amber
-    '#e8a070', // amber light
-    '#5a7a62', // sage
-    '#8aaa92', // sage light
-    '#5a6b7a', // slate
-    '#8a9baa', // slate light
-    '#d4b896', // warm paper
-    '#b35a5a', // rose
-  ];
-
-  const particleCount = 17;
-
-  for (let i = 0; i < particleCount; i++) {
-    const el = document.createElement('div');
-
-    const isCircle = Math.random() > 0.5;
-    const size = 5 + Math.random() * 6; // 5–11px
-    const color = colors[Math.floor(Math.random() * colors.length)];
-
-    el.style.cssText = `
-      position: fixed;
-      left: ${x}px;
-      top: ${y}px;
-      width: ${size}px;
-      height: ${size}px;
-      background: ${color};
-      border-radius: ${isCircle ? '50%' : '2px'};
-      pointer-events: none;
-      z-index: 9999;
-      transform: translate(-50%, -50%);
-      opacity: 1;
-    `;
-    document.body.appendChild(el);
-
-    // Physics: random angle and speed for the outward burst
-    const angle   = Math.random() * Math.PI * 2;
-    const speed   = 60 + Math.random() * 120;
-    const vx      = Math.cos(angle) * speed;
-    const vy      = Math.sin(angle) * speed - 80; // bias upward
-    const gravity = 200;
-
-    const startTime = performance.now();
-    const duration  = 700 + Math.random() * 200; // 700–900ms
-
-    function frame(now) {
-      const elapsed  = (now - startTime) / 1000;
-      const progress = elapsed / (duration / 1000);
-
-      if (progress >= 1) { el.remove(); return; }
-
-      const px = vx * elapsed;
-      const py = vy * elapsed + 0.5 * gravity * elapsed * elapsed;
-      const opacity = progress < 0.5 ? 1 : 1 - (progress - 0.5) * 2;
-      const rotate  = elapsed * 200 * (isCircle ? 0 : 1);
-
-      el.style.transform = `translate(calc(-50% + ${px}px), calc(-50% + ${py}px)) rotate(${rotate}deg)`;
-      el.style.opacity = opacity;
-
-      requestAnimationFrame(frame);
-    }
-
-    requestAnimationFrame(frame);
-  }
-}
-
-/**
- * animateCardOut(card)
- *
- * Smoothly removes a mission card: fade + scale down, then confetti.
- * After the animation, checks if the grid is now empty.
- */
-function animateCardOut(card) {
-  if (!card) return;
-
-  const rect = card.getBoundingClientRect();
-  shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-
-  card.classList.add('closing');
-  setTimeout(() => {
-    card.remove();
-    checkAndShowEmptyState();
-  }, 300);
-}
-
-/**
- * showToast(message)
- *
- * Brief pop-up notification at the bottom of the screen.
- */
-function showToast(message) {
-  const toast = document.getElementById('toast');
-  document.getElementById('toastText').textContent = message;
-  toast.classList.add('visible');
-  setTimeout(() => toast.classList.remove('visible'), 2500);
-}
-
-/**
- * checkAndShowEmptyState()
- *
- * Shows a cheerful "Inbox zero" message when all domain cards are gone.
- */
-function checkAndShowEmptyState() {
-  const missionsEl = document.getElementById('openTabsMissions');
-  if (!missionsEl) return;
-
-  const remaining = missionsEl.querySelectorAll('.mission-card:not(.closing)').length;
-  if (remaining > 0) return;
-
-  missionsEl.replaceChildren();
-  const emptyState = document.createElement('div');
-  emptyState.className = 'missions-empty-state';
-  const checkmark = document.createElement('div');
-  checkmark.className = 'empty-checkmark';
-  checkmark.appendChild(makeIcon('check', 1.5));
-  emptyState.appendChild(checkmark);
-  appendText(emptyState, 'empty-title', 'Inbox zero, but for tabs.');
-  appendText(emptyState, 'empty-subtitle', "You're free.");
-  missionsEl.appendChild(emptyState);
-
-  const countEl = document.getElementById('openTabsSectionCount');
-  if (countEl) countEl.textContent = '0 domains';
-}
-
-/**
- * timeAgo(dateStr)
- *
- * Converts an ISO date string into a human-friendly relative time.
- * "2026-04-04T10:00:00Z" → "2 hrs ago" or "yesterday"
- */
-function timeAgo(dateStr) {
-  if (!dateStr) return '';
-  const then = new Date(dateStr);
-  const now  = new Date();
-  const diffMins  = Math.floor((now - then) / 60000);
-  const diffHours = Math.floor((now - then) / 3600000);
-  const diffDays  = Math.floor((now - then) / 86400000);
-
-  if (diffMins < 1)   return 'just now';
-  if (diffMins < 60)  return diffMins + ' min ago';
-  if (diffHours < 24) return diffHours + ' hr' + (diffHours !== 1 ? 's' : '') + ' ago';
-  if (diffDays === 1) return 'yesterday';
-  return diffDays + ' days ago';
-}
-
-/**
- * getGreeting() — "Good morning / afternoon / evening"
- */
-function getGreeting() {
-  const hour = new Date().getHours();
-  if (hour < 12) return 'Good morning';
-  if (hour < 17) return 'Good afternoon';
-  return 'Good evening';
-}
-
-/**
- * getDateDisplay() — "Friday, April 4, 2026"
- */
-function getDateDisplay() {
-  return new Date().toLocaleDateString('en-US', {
-    weekday: 'long',
-    year:    'numeric',
-    month:   'long',
-    day:     'numeric',
+    completedAt: '',
   });
+  await writeSavedTabs(saved);
+  state.saved = saved;
+  return true;
 }
 
-
-/* ----------------------------------------------------------------
-   DOMAIN & TITLE CLEANUP HELPERS
-   ---------------------------------------------------------------- */
-
-// Map of known hostnames → friendly display names.
-const FRIENDLY_DOMAINS = {
-  'github.com':           'GitHub',
-  'www.github.com':       'GitHub',
-  'gist.github.com':      'GitHub Gist',
-  'youtube.com':          'YouTube',
-  'www.youtube.com':      'YouTube',
-  'music.youtube.com':    'YouTube Music',
-  'x.com':                'X',
-  'www.x.com':            'X',
-  'twitter.com':          'X',
-  'www.twitter.com':      'X',
-  'reddit.com':           'Reddit',
-  'www.reddit.com':       'Reddit',
-  'old.reddit.com':       'Reddit',
-  'substack.com':         'Substack',
-  'www.substack.com':     'Substack',
-  'medium.com':           'Medium',
-  'www.medium.com':       'Medium',
-  'linkedin.com':         'LinkedIn',
-  'www.linkedin.com':     'LinkedIn',
-  'stackoverflow.com':    'Stack Overflow',
-  'www.stackoverflow.com':'Stack Overflow',
-  'news.ycombinator.com': 'Hacker News',
-  'google.com':           'Google',
-  'www.google.com':       'Google',
-  'mail.google.com':      'Gmail',
-  'docs.google.com':      'Google Docs',
-  'drive.google.com':     'Google Drive',
-  'calendar.google.com':  'Google Calendar',
-  'meet.google.com':      'Google Meet',
-  'gemini.google.com':    'Gemini',
-  'chatgpt.com':          'ChatGPT',
-  'www.chatgpt.com':      'ChatGPT',
-  'chat.openai.com':      'ChatGPT',
-  'claude.ai':            'Claude',
-  'www.claude.ai':        'Claude',
-  'code.claude.com':      'Claude Code',
-  'notion.so':            'Notion',
-  'www.notion.so':        'Notion',
-  'figma.com':            'Figma',
-  'www.figma.com':        'Figma',
-  'slack.com':            'Slack',
-  'app.slack.com':        'Slack',
-  'discord.com':          'Discord',
-  'www.discord.com':      'Discord',
-  'wikipedia.org':        'Wikipedia',
-  'en.wikipedia.org':     'Wikipedia',
-  'amazon.com':           'Amazon',
-  'www.amazon.com':       'Amazon',
-  'netflix.com':          'Netflix',
-  'www.netflix.com':      'Netflix',
-  'spotify.com':          'Spotify',
-  'open.spotify.com':     'Spotify',
-  'vercel.com':           'Vercel',
-  'www.vercel.com':       'Vercel',
-  'npmjs.com':            'npm',
-  'www.npmjs.com':        'npm',
-  'developer.mozilla.org':'MDN',
-  'arxiv.org':            'arXiv',
-  'www.arxiv.org':        'arXiv',
-  'huggingface.co':       'Hugging Face',
-  'www.huggingface.co':   'Hugging Face',
-  'producthunt.com':      'Product Hunt',
-  'www.producthunt.com':  'Product Hunt',
-  'xiaohongshu.com':      'RedNote',
-  'www.xiaohongshu.com':  'RedNote',
-  'local-files':          'Local Files',
-};
-
-function friendlyDomain(hostname) {
-  if (!hostname) return '';
-  if (FRIENDLY_DOMAINS[hostname]) return FRIENDLY_DOMAINS[hostname];
-
-  if (hostname.endsWith('.substack.com') && hostname !== 'substack.com') {
-    return capitalize(hostname.replace('.substack.com', '')) + "'s Substack";
-  }
-  if (hostname.endsWith('.github.io')) {
-    return capitalize(hostname.replace('.github.io', '')) + ' (GitHub Pages)';
-  }
-
-  let clean = hostname
-    .replace(/^www\./, '')
-    .replace(/\.(com|org|net|io|co|ai|dev|app|so|me|xyz|info|us|uk|co\.uk|co\.jp)$/, '');
-
-  return clean.split('.').map(part => capitalize(part)).join(' ');
+async function updateSavedTab(savedId, updates) {
+  const saved = await readSavedTabs();
+  const next = saved.map(item => item.id === String(savedId) ? { ...item, ...updates } : item);
+  await writeSavedTabs(next);
+  state.saved = next;
 }
 
-function capitalize(str) {
-  if (!str) return '';
-  return str.charAt(0).toUpperCase() + str.slice(1);
+async function loadDashboard() {
+  if (DEMO_MODE) {
+    state.tabs = DEMO_TABS.map(tab => ({ ...tab }));
+    state.currentWindowId = 1;
+    state.saved = await readSavedTabs();
+    state.previews = {};
+    state.captureProgress = null;
+    return;
+  }
+  const results = await Promise.all([
+    chrome.tabs.query({}),
+    chrome.windows.getCurrent(),
+    readSavedTabs(),
+    chrome.storage.session.get(['tabPreviews', 'previewCaptureProgress']),
+  ]);
+  state.tabs = results[0].map(normalizeTab).filter(Boolean);
+  state.currentWindowId = results[1].id;
+  state.saved = results[2];
+  state.previews = normalizePreviewStore(results[3].tabPreviews);
+  state.captureProgress = results[3].previewCaptureProgress || null;
 }
 
-function stripTitleNoise(title) {
-  if (!title) return '';
-  // Strip leading notification count: "(2) Title"
-  title = title.replace(/^\(\d+\+?\)\s*/, '');
-  // Strip inline counts like "Inbox (16,359)"
-  title = title.replace(/\s*\([\d,]+\+?\)\s*/g, ' ');
-  // Strip email addresses (privacy + cleaner display)
-  title = title.replace(/\s*[\-\u2010-\u2015]\s*[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, '');
-  title = title.replace(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, '');
-  // Clean X/Twitter format
-  title = title.replace(/\s+on X:\s*/, ': ');
-  title = title.replace(/\s*\/\s*X\s*$/, '');
-  return title.trim();
-}
-
-function cleanTitle(title, hostname) {
-  if (!title || !hostname) return title || '';
-
-  const friendly = friendlyDomain(hostname);
-  const domain   = hostname.replace(/^www\./, '');
-  const seps     = [' - ', ' | ', ' — ', ' · ', ' – '];
-
-  for (const sep of seps) {
-    const idx = title.lastIndexOf(sep);
-    if (idx === -1) continue;
-    const suffix     = title.slice(idx + sep.length).trim();
-    const suffixLow  = suffix.toLowerCase();
-    if (
-      suffixLow === domain.toLowerCase() ||
-      suffixLow === friendly.toLowerCase() ||
-      suffixLow === domain.replace(/\.\w+$/, '').toLowerCase() ||
-      domain.toLowerCase().includes(suffixLow) ||
-      friendly.toLowerCase().includes(suffixLow)
-    ) {
-      const cleaned = title.slice(0, idx).trim();
-      if (cleaned.length >= 5) return cleaned;
-    }
-  }
-  return title;
-}
-
-function smartTitle(title, url) {
-  if (!url) return title || '';
-  let pathname = '', hostname = '';
-  try { const u = new URL(url); pathname = u.pathname; hostname = u.hostname; }
-  catch { return title || ''; }
-
-  const titleIsUrl = !title || title === url || title.startsWith(hostname) || title.startsWith('http');
-
-  if ((hostname === 'x.com' || hostname === 'twitter.com' || hostname === 'www.x.com') && pathname.includes('/status/')) {
-    const username = pathname.split('/')[1];
-    if (username) return titleIsUrl ? `Post by @${username}` : title;
-  }
-
-  if (hostname === 'github.com' || hostname === 'www.github.com') {
-    const parts = pathname.split('/').filter(Boolean);
-    if (parts.length >= 2) {
-      const [owner, repo, ...rest] = parts;
-      if (rest[0] === 'issues' && rest[1]) return `${owner}/${repo} Issue #${rest[1]}`;
-      if (rest[0] === 'pull'   && rest[1]) return `${owner}/${repo} PR #${rest[1]}`;
-      if (rest[0] === 'blob' || rest[0] === 'tree') return `${owner}/${repo} — ${rest.slice(2).join('/')}`;
-      if (titleIsUrl) return `${owner}/${repo}`;
-    }
-  }
-
-  if ((hostname === 'www.youtube.com' || hostname === 'youtube.com') && pathname === '/watch') {
-    if (titleIsUrl) return 'YouTube Video';
-  }
-
-  if ((hostname === 'www.reddit.com' || hostname === 'reddit.com' || hostname === 'old.reddit.com') && pathname.includes('/comments/')) {
-    const parts  = pathname.split('/').filter(Boolean);
-    const subIdx = parts.indexOf('r');
-    if (subIdx !== -1 && parts[subIdx + 1]) {
-      if (titleIsUrl) return `r/${parts[subIdx + 1]} post`;
-    }
-  }
-
-  return title || url;
-}
-
-
-/* ----------------------------------------------------------------
-   IN-MEMORY STORE FOR OPEN-TAB GROUPS
-   ---------------------------------------------------------------- */
-let domainGroups = [];
-
-
-/* ----------------------------------------------------------------
-   HELPER: filter out browser-internal pages
-   ---------------------------------------------------------------- */
-
-/**
- * getRealTabs()
- *
- * Returns tabs that are real web pages — no chrome://, extension
- * pages, about:blank, etc.
- */
-function getRealTabs() {
-  return openTabs.filter(t => {
-    const url = t.url || '';
-    return (
-      !url.startsWith('chrome://') &&
-      !url.startsWith('chrome-extension://') &&
-      !url.startsWith('about:') &&
-      !url.startsWith('edge://') &&
-      !url.startsWith('brave://')
-    );
+function visibleWindowGroups() {
+  const query = state.query.trim().toLowerCase();
+  const tabs = state.tabs.filter(tab => {
+    if (!query) return true;
+    return (tab.title + ' ' + tab.url + ' ' + displayDomain(tab.url)).toLowerCase().includes(query);
   });
+  const byWindow = new Map();
+  tabs.forEach(tab => {
+    if (!byWindow.has(tab.windowId)) byWindow.set(tab.windowId, []);
+    byWindow.get(tab.windowId).push(tab);
+  });
+  const windowIds = [...byWindow.keys()].sort((left, right) => {
+    if (left === state.currentWindowId) return -1;
+    if (right === state.currentWindowId) return 1;
+    return left - right;
+  });
+  return windowIds.map((windowId, index) => ({
+    id: windowId,
+    title: windowId === state.currentWindowId ? 'This window' : 'Window ' + String(index + 1),
+    tabs: byWindow.get(windowId).sort((left, right) => left.index - right.index),
+  }));
 }
 
-/**
- * checkTabOutDupes()
- *
- * Counts how many Tab Out pages are open. If more than 1,
- * shows a banner offering to close the extras.
- */
-function checkTabOutDupes() {
-  const tabOutTabs = openTabs.filter(t => t.isTabOut);
-  const banner  = document.getElementById('tabOutDupeBanner');
-  const countEl = document.getElementById('tabOutDupeCount');
-  if (!banner) return;
+function duplicateCounts() {
+  const counts = new Map();
+  state.tabs.forEach(tab => counts.set(tab.url, (counts.get(tab.url) || 0) + 1));
+  return counts;
+}
 
-  if (tabOutTabs.length > 1) {
-    if (countEl) countEl.textContent = tabOutTabs.length;
-    banner.style.display = 'flex';
+function createPreview(tab) {
+  const preview = document.createElement('div');
+  preview.className = 'tab-preview';
+  const captured = previewForTab(tab);
+  if (captured) {
+    const image = document.createElement('img');
+    image.className = 'tab-preview-image';
+    image.src = captured.dataUrl;
+    image.alt = 'Captured preview of ' + tab.title;
+    image.decoding = 'async';
+    preview.appendChild(image);
+    const timestamp = document.createElement('span');
+    timestamp.className = 'preview-timestamp';
+    timestamp.append(createSvgIcon('camera'));
+    appendText(timestamp, '', 'Captured ' + timeAgo(captured.capturedAt));
+    preview.appendChild(timestamp);
   } else {
-    banner.style.display = 'none';
+    const empty = document.createElement('div');
+    empty.className = 'preview-pending';
+    empty.append(createSiteMark(tab, 'preview-hero-mark'));
+    const copy = document.createElement('span');
+    copy.className = 'preview-pending-copy';
+    appendText(copy, 'preview-pending-title', 'Preview not captured', 'strong');
+    appendText(copy, 'preview-pending-detail', 'Open this tab, or capture all tabs.');
+    empty.appendChild(copy);
+    preview.appendChild(empty);
   }
+  return preview;
 }
 
+function createTabCard(tab, counts, cardIndex, animate) {
+  const card = document.createElement('article');
+  card.className = 'tab-card';
+  if (tab.active) card.classList.add('is-active');
+  if (animate && cardIndex < 12) {
+    card.classList.add('is-entering');
+    card.style.animationDelay = String(Math.min(cardIndex, 8) * 28) + 'ms';
+  }
 
-/* ----------------------------------------------------------------
-   OVERFLOW CHIPS ("+N more" expand button in domain cards)
-   ---------------------------------------------------------------- */
+  const primary = document.createElement('button');
+  primary.type = 'button';
+  primary.className = 'tab-card-main';
+  primary.dataset.action = 'focus-tab';
+  primary.dataset.tabId = String(tab.id);
+  primary.setAttribute('aria-label', 'Switch to ' + tab.title);
+  primary.appendChild(createPreview(tab));
 
-function buildOverflowChips(hiddenTabs, urlCounts = {}) {
-  const fragment = document.createDocumentFragment();
-  const hiddenContainer = document.createElement('div');
-  hiddenContainer.className = 'page-chips-overflow';
-  hiddenContainer.style.display = 'none';
-  hiddenTabs.forEach(tab => {
-    const chip = createPageChip(tab, urlCounts);
-    if (chip) hiddenContainer.appendChild(chip);
-  });
-  fragment.appendChild(hiddenContainer);
+  const metadata = document.createElement('div');
+  metadata.className = 'tab-card-meta';
+  const title = appendText(metadata, 'tab-title', tab.title, 'strong');
+  title.title = tab.title;
+  const detail = document.createElement('div');
+  detail.className = 'tab-detail';
+  appendText(detail, 'tab-domain', displayDomain(tab.url));
+  appendText(detail, 'tab-position', '#' + String(tab.index + 1));
+  metadata.appendChild(detail);
+  primary.appendChild(metadata);
 
-  const expandChip = document.createElement('div');
-  expandChip.className = 'page-chip page-chip-overflow clickable';
-  expandChip.dataset.action = 'expand-chips';
-  appendText(expandChip, 'chip-text', `+${hiddenTabs.length} more`);
-  fragment.appendChild(expandChip);
-  return fragment;
-}
-
-function createPageChip(tab, urlCounts = {}) {
-  const parsedUrl = parseAllowedTabUrl(tab && tab.url);
-  if (!parsedUrl) return null;
-
-  const url = parsedUrl.toString();
-  const label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), url), '');
-  const count = urlCounts[tab.url] || 1;
-  const chip = document.createElement('div');
-  chip.className = `page-chip clickable${count > 1 ? ' chip-has-dupes' : ''}`;
-  chip.dataset.action = 'focus-tab';
-  chip.dataset.tabUrl = url;
-  chip.title = label;
-  addFavicon(chip, url);
-  appendText(chip, 'chip-text', label);
-  if (count > 1) appendText(chip, 'chip-dupe-badge', `(${count}x)`);
+  if (tab.active) {
+    const activeBadge = document.createElement('span');
+    activeBadge.className = 'active-badge';
+    activeBadge.textContent = 'Active';
+    card.appendChild(activeBadge);
+  }
+  const copies = counts.get(tab.url) || 1;
+  if (copies > 1) {
+    const duplicate = document.createElement('span');
+    duplicate.className = 'duplicate-badge';
+    duplicate.textContent = String(copies) + '×';
+    duplicate.title = String(copies) + ' identical tabs are open';
+    card.appendChild(duplicate);
+  }
 
   const actions = document.createElement('div');
-  actions.className = 'chip-actions';
-  const saveButton = makeButton('chip-action chip-save', 'defer-single-tab', 'Save for later', 'bookmark');
-  saveButton.dataset.tabUrl = url;
-  saveButton.dataset.tabTitle = label;
-  const closeButton = makeButton('chip-action chip-close', 'close-single-tab', 'Close this tab', 'close', 2.5);
-  closeButton.dataset.tabUrl = url;
-  actions.append(saveButton, closeButton);
-  chip.appendChild(actions);
-  return chip;
-}
-
-
-/* ----------------------------------------------------------------
-   DOMAIN CARD RENDERER
-   ---------------------------------------------------------------- */
-
-/**
- * renderDomainCard(group, groupIndex)
- *
- * Builds the HTML for one domain group card.
- * group = { domain: string, tabs: [{ url, title, id, windowId, active }] }
- */
-function renderDomainCard(group) {
-  const tabs      = group.tabs || [];
-  const tabCount  = tabs.length;
-  const isLanding = group.domain === '__landing-pages__';
-  const stableId  = 'domain-' + group.domain.replace(/[^a-z0-9]/g, '-');
-
-  // Count duplicates (exact URL match)
-  const urlCounts = {};
-  for (const tab of tabs) urlCounts[tab.url] = (urlCounts[tab.url] || 0) + 1;
-  const dupeUrls   = Object.entries(urlCounts).filter(([, c]) => c > 1);
-  const hasDupes   = dupeUrls.length > 0;
-  const totalExtras = dupeUrls.reduce((s, [, c]) => s + c - 1, 0);
-
-  // Deduplicate for display: show each URL once, with (Nx) badge if duped
-  const seen = new Set();
-  const uniqueTabs = [];
-  for (const tab of tabs) {
-    if (!seen.has(tab.url)) { seen.add(tab.url); uniqueTabs.push(tab); }
-  }
-
-  const visibleTabs = uniqueTabs.slice(0, 8);
-  const extraCount  = uniqueTabs.length - visibleTabs.length;
-
-  const card = document.createElement('div');
-  card.className = `mission-card domain-card ${hasDupes ? 'has-amber-bar' : 'has-neutral-bar'}`;
-  card.dataset.domainId = stableId;
-
-  const statusBar = document.createElement('div');
-  statusBar.className = 'status-bar';
-  const content = document.createElement('div');
-  content.className = 'mission-content';
-  const top = document.createElement('div');
-  top.className = 'mission-top';
-  appendText(top, 'mission-name', isLanding ? 'Homepages' : (group.label || friendlyDomain(group.domain)));
-
-  const tabBadge = document.createElement('span');
-  tabBadge.className = 'open-tabs-badge';
-  tabBadge.appendChild(makeIcon('tabs'));
-  tabBadge.appendChild(document.createTextNode(`${tabCount} tab${tabCount !== 1 ? 's' : ''} open`));
-  top.appendChild(tabBadge);
-
-  if (hasDupes) {
-    const dupeBadge = document.createElement('span');
-    dupeBadge.className = 'open-tabs-badge';
-    dupeBadge.style.color = 'var(--accent-amber)';
-    dupeBadge.style.background = 'rgba(200,113,58,0.08)';
-    dupeBadge.textContent = `${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}`;
-    top.appendChild(dupeBadge);
-  }
-
-  const pages = document.createElement('div');
-  pages.className = 'mission-pages';
-  visibleTabs.forEach(tab => {
-    const chip = createPageChip(tab, urlCounts);
-    if (chip) pages.appendChild(chip);
-  });
-  if (extraCount > 0) pages.appendChild(buildOverflowChips(uniqueTabs.slice(8), urlCounts));
-
-  const actions = document.createElement('div');
-  actions.className = 'actions';
-  const closeButton = makeButton('action-btn close-tabs', 'close-domain-tabs', '', 'close');
-  closeButton.dataset.domainId = stableId;
-  closeButton.appendChild(document.createTextNode(`Close all ${tabCount} tab${tabCount !== 1 ? 's' : ''}`));
-  actions.appendChild(closeButton);
-
-  if (hasDupes) {
-    const dedupButton = makeButton('action-btn', 'dedup-keep-one', '', null);
-    dedupButton.dataset.dupeUrls = dupeUrls.map(([url]) => encodeURIComponent(url)).join(',');
-    dedupButton.appendChild(document.createTextNode(`Close ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}`));
-    actions.appendChild(dedupButton);
-  }
-
-  content.append(top, pages, actions);
-  const meta = document.createElement('div');
-  meta.className = 'mission-meta';
-  appendText(meta, 'mission-page-count', tabCount);
-  appendText(meta, 'mission-page-label', 'tabs');
-  card.append(statusBar, content, meta);
+  actions.className = 'tab-card-actions';
+  actions.append(
+    createActionButton({ action: 'save-tab', label: 'Save for later', icon: 'bookmark', tabId: tab.id }),
+    createActionButton({ action: 'close-tab', label: 'Close tab', icon: 'close', tabId: tab.id, className: 'card-action card-action-danger' }),
+  );
+  card.append(primary, actions);
   return card;
 }
 
+function createWindowSection(group, counts, cardOffset, animate) {
+  const section = document.createElement('section');
+  section.className = 'window-section';
+  const header = document.createElement('div');
+  header.className = 'window-section-header';
+  const heading = document.createElement('div');
+  heading.className = 'window-heading';
+  const icon = document.createElement('span');
+  icon.className = 'window-icon';
+  icon.appendChild(createSvgIcon('window'));
+  const copy = document.createElement('div');
+  appendText(copy, 'window-kicker', group.id === state.currentWindowId ? 'CURRENT CONTEXT' : 'WINDOW ' + String(group.id).padStart(2, '0'));
+  appendText(copy, 'window-title', group.title, 'h2');
+  heading.append(icon, copy);
+  const count = document.createElement('span');
+  count.className = 'window-count';
+  count.textContent = String(group.tabs.length) + ' tab' + (group.tabs.length === 1 ? '' : 's');
+  header.append(heading, count);
 
-/* ----------------------------------------------------------------
-   SAVED FOR LATER — Render Checklist Column
-   ---------------------------------------------------------------- */
-
-/**
- * renderDeferredColumn()
- *
- * Reads saved tabs from chrome.storage.local and renders the right-side
- * "Saved for Later" checklist column. Shows active items as a checklist
- * and completed items in a collapsible archive.
- */
-async function renderDeferredColumn() {
-  const column         = document.getElementById('deferredColumn');
-  const list           = document.getElementById('deferredList');
-  const empty          = document.getElementById('deferredEmpty');
-  const countEl        = document.getElementById('deferredCount');
-  const archiveEl      = document.getElementById('deferredArchive');
-  const archiveCountEl = document.getElementById('archiveCount');
-  const archiveList    = document.getElementById('archiveList');
-
-  if (!column) return;
-
-  try {
-    const { active, archived } = await getSavedTabs();
-
-    // Hide the entire column if there's nothing to show
-    if (active.length === 0 && archived.length === 0) {
-      column.style.display = 'none';
-      return;
-    }
-
-    column.style.display = 'block';
-
-    // Render active checklist items
-    if (active.length > 0) {
-      countEl.textContent = `${active.length} item${active.length !== 1 ? 's' : ''}`;
-      list.replaceChildren(...active.map(renderDeferredItem));
-      list.style.display = 'block';
-      empty.style.display = 'none';
-    } else {
-      list.style.display = 'none';
-      countEl.textContent = '';
-      empty.style.display = 'block';
-    }
-
-    // Render archive section
-    if (archived.length > 0) {
-      archiveCountEl.textContent = `(${archived.length})`;
-      archiveList.replaceChildren(...archived.map(renderArchiveItem));
-      archiveEl.style.display = 'block';
-    } else {
-      archiveEl.style.display = 'none';
-    }
-
-  } catch (err) {
-    console.warn('[tab-out] Could not load saved tabs:', err);
-    column.style.display = 'none';
-  }
+  const grid = document.createElement('div');
+  grid.className = 'tab-grid';
+  group.tabs.forEach((tab, index) => grid.appendChild(createTabCard(tab, counts, cardOffset + index, animate)));
+  section.append(header, grid);
+  return section;
 }
 
-/**
- * renderDeferredItem(item)
- *
- * Builds HTML for one active checklist item: checkbox, title link,
- * domain, time ago, dismiss button.
- */
-function renderDeferredItem(item) {
-  let domain = '';
-  const parsedUrl = parseAllowedTabUrl(item.url);
-  if (parsedUrl) domain = parsedUrl.hostname.replace(/^www\./, '');
-  const ago = timeAgo(item.savedAt);
-
-  const row = document.createElement('div');
-  row.className = 'deferred-item';
-  row.dataset.deferredId = item.id;
-  const checkbox = document.createElement('input');
-  checkbox.type = 'checkbox';
-  checkbox.className = 'deferred-checkbox';
-  checkbox.dataset.action = 'check-deferred';
-  checkbox.dataset.deferredId = item.id;
-  const info = document.createElement('div');
-  info.className = 'deferred-info';
-  const link = document.createElement('a');
-  link.className = 'deferred-title';
-  link.href = parsedUrl.toString();
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.referrerPolicy = 'no-referrer';
-  link.title = item.title || item.url;
-  addFavicon(link, item.url, 'deferred-favicon');
-  link.appendChild(document.createTextNode(item.title || item.url));
-  const meta = document.createElement('div');
-  meta.className = 'deferred-meta';
-  appendText(meta, '', domain);
-  appendText(meta, '', ago);
-  info.append(link, meta);
-  const dismiss = makeButton('deferred-dismiss', 'dismiss-deferred', 'Dismiss', 'close');
-  dismiss.dataset.deferredId = item.id;
-  row.append(checkbox, info, dismiss);
-  return row;
-}
-
-/**
- * renderArchiveItem(item)
- *
- * Builds HTML for one completed/archived item (simpler: just title + date).
- */
-function renderArchiveItem(item) {
-  const ago = item.completedAt ? timeAgo(item.completedAt) : timeAgo(item.savedAt);
-  const parsedUrl = parseAllowedTabUrl(item.url);
-  if (!parsedUrl) return document.createDocumentFragment();
-  const row = document.createElement('div');
-  row.className = 'archive-item';
-  const link = document.createElement('a');
-  link.className = 'archive-item-title';
-  link.href = parsedUrl.toString();
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.referrerPolicy = 'no-referrer';
-  link.title = item.title || item.url;
-  link.textContent = item.title || item.url;
-  const date = document.createElement('span');
-  date.className = 'archive-item-date';
-  date.textContent = ago;
-  row.append(link, date);
-  return row;
-}
-
-
-/* ----------------------------------------------------------------
-   MAIN DASHBOARD RENDERER
-   ---------------------------------------------------------------- */
-
-/**
- * renderStaticDashboard()
- *
- * The main render function:
- * 1. Paints greeting + date
- * 2. Fetches open tabs via chrome.tabs.query()
- * 3. Groups tabs by domain (with landing pages pulled out to their own group)
- * 4. Renders domain cards
- * 5. Updates footer stats
- * 6. Renders the "Saved for Later" checklist
- */
-async function renderStaticDashboard() {
-  // --- Header ---
-  const greetingEl = document.getElementById('greeting');
-  const dateEl     = document.getElementById('dateDisplay');
-  if (greetingEl) greetingEl.textContent = getGreeting();
-  if (dateEl)     dateEl.textContent     = getDateDisplay();
-
-  // --- Fetch tabs ---
-  await fetchOpenTabs();
-  const realTabs = getRealTabs();
-
-  // --- Group tabs by domain ---
-  // Landing pages (Gmail inbox, Twitter home, etc.) get their own special group
-  // so they can be closed together without affecting content tabs on the same domain.
-  const LANDING_PAGE_PATTERNS = [
-    { hostname: 'mail.google.com', test: (p, h) =>
-        !h.includes('#inbox/') && !h.includes('#sent/') && !h.includes('#search/') },
-    { hostname: 'x.com',               pathExact: ['/home'] },
-    { hostname: 'www.linkedin.com',    pathExact: ['/'] },
-    { hostname: 'github.com',          pathExact: ['/'] },
-    { hostname: 'www.youtube.com',     pathExact: ['/'] },
-    // Merge personal patterns from config.local.js (if it exists)
-    ...(Array.isArray(globalThis.LOCAL_LANDING_PAGE_PATTERNS) ? globalThis.LOCAL_LANDING_PAGE_PATTERNS : []),
-  ];
-
-  function isLandingPage(url) {
-    try {
-      const parsed = new URL(url);
-      return LANDING_PAGE_PATTERNS.some(p => {
-        // Support both exact hostname and suffix matching (for wildcard subdomains)
-        const hostnameMatch = p.hostname
-          ? parsed.hostname === p.hostname
-          : p.hostnameEndsWith
-            ? parsed.hostname.endsWith(p.hostnameEndsWith)
-            : false;
-        if (!hostnameMatch) return false;
-        if (p.test)       return p.test(parsed.pathname, url);
-        if (p.pathPrefix) return parsed.pathname.startsWith(p.pathPrefix);
-        if (p.pathExact)  return p.pathExact.includes(parsed.pathname);
-        return parsed.pathname === '/';
-      });
-    } catch { return false; }
-  }
-
-  domainGroups = [];
-  const groupMap    = {};
-  const landingTabs = [];
-
-  // Custom group rules from config.local.js (if any)
-  const customGroups = Array.isArray(globalThis.LOCAL_CUSTOM_GROUPS) ? globalThis.LOCAL_CUSTOM_GROUPS : [];
-
-  // Check if a URL matches a custom group rule; returns the rule or null
-  function matchCustomGroup(url) {
-    try {
-      const parsed = new URL(url);
-      return customGroups.find(r => {
-        const hostMatch = r.hostname
-          ? parsed.hostname === r.hostname
-          : r.hostnameEndsWith
-            ? parsed.hostname.endsWith(r.hostnameEndsWith)
-            : false;
-        if (!hostMatch) return false;
-        if (r.pathPrefix) return parsed.pathname.startsWith(r.pathPrefix);
-        return true; // hostname matched, no path filter
-      }) || null;
-    } catch { return null; }
-  }
-
-  for (const tab of realTabs) {
-    try {
-      if (isLandingPage(tab.url)) {
-        landingTabs.push(tab);
-        continue;
-      }
-
-      // Check custom group rules first (e.g. merge subdomains, split by path)
-      const customRule = matchCustomGroup(tab.url);
-      if (customRule) {
-        const key = customRule.groupKey;
-        if (!groupMap[key]) groupMap[key] = { domain: key, label: customRule.groupLabel, tabs: [] };
-        groupMap[key].tabs.push(tab);
-        continue;
-      }
-
-      let hostname;
-      if (tab.url && tab.url.startsWith('file://')) {
-        hostname = 'local-files';
-      } else {
-        hostname = new URL(tab.url).hostname;
-      }
-      if (!hostname) continue;
-
-      if (!groupMap[hostname]) groupMap[hostname] = { domain: hostname, tabs: [] };
-      groupMap[hostname].tabs.push(tab);
-    } catch {
-      // Skip malformed URLs
-    }
-  }
-
-  if (landingTabs.length > 0) {
-    groupMap['__landing-pages__'] = { domain: '__landing-pages__', tabs: landingTabs };
-  }
-
-  // Sort: landing pages first, then domains from landing page sites, then by tab count
-  // Collect exact hostnames and suffix patterns for priority sorting
-  const landingHostnames = new Set(LANDING_PAGE_PATTERNS.map(p => p.hostname).filter(Boolean));
-  const landingSuffixes = LANDING_PAGE_PATTERNS.map(p => p.hostnameEndsWith).filter(Boolean);
-  function isLandingDomain(domain) {
-    if (landingHostnames.has(domain)) return true;
-    return landingSuffixes.some(s => domain.endsWith(s));
-  }
-  domainGroups = Object.values(groupMap).sort((a, b) => {
-    const aIsLanding = a.domain === '__landing-pages__';
-    const bIsLanding = b.domain === '__landing-pages__';
-    if (aIsLanding !== bIsLanding) return aIsLanding ? -1 : 1;
-
-    const aIsPriority = isLandingDomain(a.domain);
-    const bIsPriority = isLandingDomain(b.domain);
-    if (aIsPriority !== bIsPriority) return aIsPriority ? -1 : 1;
-
-    return b.tabs.length - a.tabs.length;
+function renderOverview(options = {}) {
+  const animate = options.animate === true;
+  const groups = visibleWindowGroups();
+  const counts = duplicateCounts();
+  const windowList = document.getElementById('windowList');
+  windowList.replaceChildren();
+  let cardOffset = 0;
+  groups.forEach(group => {
+    windowList.appendChild(createWindowSection(group, counts, cardOffset, animate));
+    cardOffset += group.tabs.length;
   });
-
-  // --- Render domain cards ---
-  const openTabsSection      = document.getElementById('openTabsSection');
-  const openTabsMissionsEl   = document.getElementById('openTabsMissions');
-  const openTabsSectionCount = document.getElementById('openTabsSectionCount');
-  const openTabsSectionTitle = document.getElementById('openTabsSectionTitle');
-
-  if (domainGroups.length > 0 && openTabsSection) {
-    if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
-    openTabsSectionCount.replaceChildren();
-    openTabsSectionCount.appendChild(document.createTextNode(`${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} `));
-    const separator = document.createElement('span');
-    separator.textContent = '·';
-    openTabsSectionCount.append(separator, document.createTextNode(' '));
-    const closeAllButton = makeButton('action-btn close-tabs', 'close-all-open-tabs', '', 'close');
-    closeAllButton.style.fontSize = '11px';
-    closeAllButton.style.padding = '3px 10px';
-    closeAllButton.appendChild(document.createTextNode(`Close all ${realTabs.length} tabs`));
-    openTabsSectionCount.appendChild(closeAllButton);
-    openTabsMissionsEl.replaceChildren(...domainGroups.map(renderDomainCard));
-    openTabsSection.style.display = 'block';
-  } else if (openTabsSection) {
-    openTabsSection.style.display = 'none';
-  }
-
-  // --- Footer stats ---
-  const statTabs = document.getElementById('statTabs');
-  if (statTabs) statTabs.textContent = openTabs.length;
-
-  // --- Check for duplicate Tab Out tabs ---
-  checkTabOutDupes();
-
-  // --- Render "Saved for Later" column ---
-  await renderDeferredColumn();
+  const visibleCount = groups.reduce((total, group) => total + group.tabs.length, 0);
+  const windowCount = new Set(state.tabs.map(tab => tab.windowId)).size;
+  const hasQuery = Boolean(state.query.trim());
+  document.getElementById('emptyState').hidden = groups.length > 0;
+  document.getElementById('emptyTitle').textContent = hasQuery ? 'No tabs match that view.' : 'Your workspace is clear.';
+  document.getElementById('emptyCopy').textContent = hasQuery
+    ? 'Try a different search, or clear the current filter.'
+    : 'Open a new tab to start a fresh workspace.';
+  document.getElementById('emptyClear').hidden = !hasQuery;
+  document.getElementById('windowSummary').textContent = String(windowCount) + ' WINDOW' + (windowCount === 1 ? '' : 'S') + ' · ' + String(state.tabs.length) + ' TAB' + (state.tabs.length === 1 ? '' : 'S');
+  document.getElementById('overviewMeta').textContent = hasQuery
+    ? String(visibleCount) + ' result' + (visibleCount === 1 ? '' : 's') + ' across your workspace.'
+    : 'A visual map of your open workspaces. Click a card to switch.';
+  document.getElementById('headerStatus').textContent = hasQuery ? 'Filtered view' : 'Visual workspace';
+  document.getElementById('footerStatus').textContent = hasQuery
+    ? String(visibleCount) + ' tab' + (visibleCount === 1 ? '' : 's') + ' visible'
+    : 'Press / to search';
+  renderCaptureStatus();
 }
 
-async function renderDashboard() {
-  await renderStaticDashboard();
+function renderCaptureStatus() {
+  const button = document.querySelector('[data-action="capture-previews"]');
+  const label = button?.querySelector('[data-capture-label]');
+  if (!button || !label) return;
+  const progress = state.captureProgress;
+  if (progress?.active) {
+    button.disabled = true;
+    label.textContent = 'Capturing ' + String(progress.completed || 0) + '/' + String(progress.total || 0);
+    return;
+  }
+  button.disabled = false;
+  label.textContent = 'Capture all';
 }
 
+function createSavedItem(item, archived) {
+  const parsed = parseAllowedTabUrl(item.url);
+  if (!parsed) return document.createDocumentFragment();
+  const row = document.createElement('article');
+  row.className = archived ? 'archive-item' : 'saved-item';
+  const link = document.createElement('a');
+  link.className = 'saved-link';
+  link.href = parsed.toString();
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.referrerPolicy = 'no-referrer';
+  link.title = item.title;
+  link.appendChild(createSiteMark({ url: item.url }, 'saved-site-mark'));
+  const copy = document.createElement('span');
+  copy.className = 'saved-copy';
+  appendText(copy, 'saved-title', item.title, 'strong');
+  appendText(copy, 'saved-domain', displayDomain(item.url) + ' · ' + timeAgo(archived ? item.completedAt : item.savedAt));
+  link.appendChild(copy);
+  row.appendChild(link);
 
-/* ----------------------------------------------------------------
-   EVENT HANDLERS — using event delegation
-
-   One listener on document handles ALL button clicks.
-   Think of it as one security guard watching the whole building
-   instead of one per door.
-   ---------------------------------------------------------------- */
-
-document.addEventListener('click', async (e) => {
-  // Walk up the DOM to find the nearest element with data-action
-  const actionEl = e.target.closest('[data-action]');
-  if (!actionEl) return;
-
-  const action = actionEl.dataset.action;
-
-  // ---- Close duplicate Tab Out tabs ----
-  if (action === 'close-tabout-dupes') {
-    await closeTabOutDupes();
-    playCloseSound();
-    const banner = document.getElementById('tabOutDupeBanner');
-    if (banner) {
-      banner.style.transition = 'opacity 0.4s';
-      banner.style.opacity = '0';
-      setTimeout(() => { banner.style.display = 'none'; banner.style.opacity = '1'; }, 400);
-    }
-    showToast('Closed extra Tab Out tabs');
-    return;
-  }
-
-  const card = actionEl.closest('.mission-card');
-
-  // ---- Expand overflow chips ("+N more") ----
-  if (action === 'expand-chips') {
-    const overflowContainer = actionEl.parentElement.querySelector('.page-chips-overflow');
-    if (overflowContainer) {
-      overflowContainer.style.display = 'contents';
-      actionEl.remove();
-    }
-    return;
-  }
-
-  // ---- Focus a specific tab ----
-  if (action === 'focus-tab') {
-    const tabUrl = actionEl.dataset.tabUrl;
-    if (parseAllowedTabUrl(tabUrl)) await focusTab(tabUrl);
-    return;
-  }
-
-  // ---- Close a single tab ----
-  if (action === 'close-single-tab') {
-    e.stopPropagation(); // don't trigger parent chip's focus-tab
-    const tabUrl = actionEl.dataset.tabUrl;
-    if (!parseAllowedTabUrl(tabUrl)) return;
-
-    // Close the tab in Chrome directly
-    const allTabs = await chrome.tabs.query({});
-    const match   = allTabs.find(t => t.url === tabUrl);
-    if (match) await chrome.tabs.remove(match.id);
-    await fetchOpenTabs();
-
-    playCloseSound();
-
-    // Animate the chip row out
-    const chip = actionEl.closest('.page-chip');
-    if (chip) {
-      const rect = chip.getBoundingClientRect();
-      shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      chip.style.transition = 'opacity 0.2s, transform 0.2s';
-      chip.style.opacity    = '0';
-      chip.style.transform  = 'scale(0.8)';
-      setTimeout(() => {
-        chip.remove();
-        // If the card now has no tabs, remove it too
-        const parentCard = document.querySelector('.mission-card:has(.mission-pages:empty)');
-        if (parentCard) animateCardOut(parentCard);
-        document.querySelectorAll('.mission-card').forEach(c => {
-          if (c.querySelectorAll('.page-chip[data-action="focus-tab"]').length === 0) {
-            animateCardOut(c);
-          }
-        });
-      }, 200);
-    }
-
-    // Update footer
-    const statTabs = document.getElementById('statTabs');
-    if (statTabs) statTabs.textContent = openTabs.length;
-
-    showToast('Tab closed');
-    return;
-  }
-
-  // ---- Save a single tab for later (then close it) ----
-  if (action === 'defer-single-tab') {
-    e.stopPropagation();
-    const tabUrl   = actionEl.dataset.tabUrl;
-    const tabTitle = actionEl.dataset.tabTitle || tabUrl;
-    if (!parseAllowedTabUrl(tabUrl)) return;
-
-    // Save to chrome.storage.local
-    try {
-      await saveTabForLater({ url: tabUrl, title: tabTitle });
-    } catch (err) {
-      console.error('[tab-out] Failed to save tab:', err);
-      showToast('Failed to save tab');
-      return;
-    }
-
-    // Close the tab in Chrome
-    const allTabs = await chrome.tabs.query({});
-    const match   = allTabs.find(t => t.url === tabUrl);
-    if (match) await chrome.tabs.remove(match.id);
-    await fetchOpenTabs();
-
-    // Animate chip out
-    const chip = actionEl.closest('.page-chip');
-    if (chip) {
-      chip.style.transition = 'opacity 0.2s, transform 0.2s';
-      chip.style.opacity    = '0';
-      chip.style.transform  = 'scale(0.8)';
-      setTimeout(() => chip.remove(), 200);
-    }
-
-    showToast('Saved for later');
-    await renderDeferredColumn();
-    return;
-  }
-
-  // ---- Check off a saved tab (moves it to archive) ----
-  if (action === 'check-deferred') {
-    const id = actionEl.dataset.deferredId;
-    if (!id) return;
-
-    await checkOffSavedTab(id);
-
-    // Animate: strikethrough first, then slide out
-    const item = actionEl.closest('.deferred-item');
-    if (item) {
-      item.classList.add('checked');
-      setTimeout(() => {
-        item.classList.add('removing');
-        setTimeout(() => {
-          item.remove();
-          renderDeferredColumn(); // refresh counts and archive
-        }, 300);
-      }, 800);
-    }
-    return;
-  }
-
-  // ---- Dismiss a saved tab (removes it entirely) ----
-  if (action === 'dismiss-deferred') {
-    const id = actionEl.dataset.deferredId;
-    if (!id) return;
-
-    await dismissSavedTab(id);
-
-    const item = actionEl.closest('.deferred-item');
-    if (item) {
-      item.classList.add('removing');
-      setTimeout(() => {
-        item.remove();
-        renderDeferredColumn();
-      }, 300);
-    }
-    return;
-  }
-
-  // ---- Close all tabs in a domain group ----
-  if (action === 'close-domain-tabs') {
-    const domainId = actionEl.dataset.domainId;
-    const group    = domainGroups.find(g => {
-      return 'domain-' + g.domain.replace(/[^a-z0-9]/g, '-') === domainId;
-    });
-    if (!group) return;
-
-    const urls      = group.tabs.map(t => t.url);
-    // Landing pages and custom groups (whose domain key isn't a real hostname)
-    // must use exact URL matching to avoid closing unrelated tabs
-    const useExact  = group.domain === '__landing-pages__' || !!group.label;
-
-    if (useExact) {
-      await closeTabsExact(urls);
-    } else {
-      await closeTabsByUrls(urls);
-    }
-
-    if (card) {
-      playCloseSound();
-      animateCardOut(card);
-    }
-
-    // Remove from in-memory groups
-    const idx = domainGroups.indexOf(group);
-    if (idx !== -1) domainGroups.splice(idx, 1);
-
-    const groupLabel = group.domain === '__landing-pages__' ? 'Homepages' : (group.label || friendlyDomain(group.domain));
-    showToast(`Closed ${urls.length} tab${urls.length !== 1 ? 's' : ''} from ${groupLabel}`);
-
-    const statTabs = document.getElementById('statTabs');
-    if (statTabs) statTabs.textContent = openTabs.length;
-    return;
-  }
-
-  // ---- Close duplicates, keep one copy ----
-  if (action === 'dedup-keep-one') {
-    const urlsEncoded = actionEl.dataset.dupeUrls || '';
-    const urls = urlsEncoded.split(',').map(u => decodeURIComponent(u)).filter(Boolean);
-    if (urls.length === 0) return;
-
-    await closeDuplicateTabs(urls, true);
-    playCloseSound();
-
-    // Hide the dedup button
-    actionEl.style.transition = 'opacity 0.2s';
-    actionEl.style.opacity    = '0';
-    setTimeout(() => actionEl.remove(), 200);
-
-    // Remove dupe badges from the card
-    if (card) {
-      card.querySelectorAll('.chip-dupe-badge').forEach(b => {
-        b.style.transition = 'opacity 0.2s';
-        b.style.opacity    = '0';
-        setTimeout(() => b.remove(), 200);
-      });
-      card.querySelectorAll('.open-tabs-badge').forEach(badge => {
-        if (badge.textContent.includes('duplicate')) {
-          badge.style.transition = 'opacity 0.2s';
-          badge.style.opacity    = '0';
-          setTimeout(() => badge.remove(), 200);
-        }
-      });
-      card.classList.remove('has-amber-bar');
-      card.classList.add('has-neutral-bar');
-    }
-
-    showToast('Closed duplicates, kept one copy each');
-    return;
-  }
-
-  // ---- Close ALL open tabs ----
-  if (action === 'close-all-open-tabs') {
-    const allUrls = openTabs
-      .filter(t => t.url && !t.url.startsWith('chrome') && !t.url.startsWith('about:'))
-      .map(t => t.url);
-    await closeTabsByUrls(allUrls);
-    playCloseSound();
-
-    document.querySelectorAll('#openTabsMissions .mission-card').forEach(c => {
-      shootConfetti(
-        c.getBoundingClientRect().left + c.offsetWidth / 2,
-        c.getBoundingClientRect().top  + c.offsetHeight / 2
-      );
-      animateCardOut(c);
-    });
-
-    showToast('All tabs closed. Fresh start.');
-    return;
-  }
-});
-
-// ---- Archive toggle — expand/collapse the archive section ----
-document.addEventListener('click', (e) => {
-  const toggle = e.target.closest('#archiveToggle');
-  if (!toggle) return;
-
-  toggle.classList.toggle('open');
-  const body = document.getElementById('archiveBody');
-  if (body) {
-    body.style.display = body.style.display === 'none' ? 'block' : 'none';
-  }
-});
-
-// ---- Archive search — filter archived items as user types ----
-document.addEventListener('input', async (e) => {
-  if (e.target.id !== 'archiveSearch') return;
-
-  const q = e.target.value.trim().toLowerCase();
-  const archiveList = document.getElementById('archiveList');
-  if (!archiveList) return;
-
-  try {
-    const { archived } = await getSavedTabs();
-
-    if (q.length < 2) {
-      // Show all archived items
-      archiveList.replaceChildren(...archived.map(renderArchiveItem));
-      return;
-    }
-
-    // Filter by title or URL containing the query string
-    const results = archived.filter(item =>
-      (item.title || '').toLowerCase().includes(q) ||
-      (item.url  || '').toLowerCase().includes(q)
+  if (!archived) {
+    const controls = document.createElement('div');
+    controls.className = 'saved-controls';
+    controls.append(
+      createActionButton({ action: 'complete-saved', label: 'Move to archive', icon: 'check', savedId: item.id, className: 'saved-action' }),
+      createActionButton({ action: 'dismiss-saved', label: 'Remove saved tab', icon: 'close', savedId: item.id, className: 'saved-action saved-action-danger' }),
     );
+    row.appendChild(controls);
+  }
+  return row;
+}
 
-    archiveList.replaceChildren(...results.map(renderArchiveItem));
-    if (results.length === 0) {
-      const emptyResults = document.createElement('div');
-      emptyResults.style.fontSize = '12px';
-      emptyResults.style.color = 'var(--muted)';
-      emptyResults.style.padding = '8px 0';
-      emptyResults.textContent = 'No results';
-      archiveList.appendChild(emptyResults);
-    }
-  } catch (err) {
-    console.warn('[tab-out] Archive search failed:', err);
+function renderSavedRail() {
+  const active = state.saved.filter(item => !item.dismissed && !item.completed);
+  const archived = state.saved.filter(item => !item.dismissed && item.completed);
+  document.getElementById('savedList').replaceChildren(...active.map(item => createSavedItem(item, false)));
+  document.getElementById('savedEmpty').hidden = active.length > 0;
+  document.getElementById('savedCount').textContent = String(active.length);
+  document.getElementById('archiveSection').hidden = archived.length === 0;
+  document.getElementById('archiveCount').textContent = '(' + String(archived.length) + ')';
+  document.getElementById('archiveList').hidden = !state.archiveOpen;
+  document.getElementById('archiveList').replaceChildren(...archived.map(item => createSavedItem(item, true)));
+  const toggle = document.querySelector('[data-action="toggle-archive"]');
+  if (toggle) toggle.setAttribute('aria-expanded', String(state.archiveOpen));
+}
+
+function setSavedRail(open) {
+  state.savedOpen = open;
+  document.body.classList.toggle('saved-rail-open', open);
+  document.getElementById('savedRail').setAttribute('aria-hidden', String(!open));
+  const trigger = document.querySelector('[data-action="open-saved"]');
+  if (trigger) trigger.setAttribute('aria-expanded', String(open));
+}
+
+function showToast(message) {
+  const toast = document.getElementById('toast');
+  document.getElementById('toastText').textContent = message;
+  toast.classList.add('is-visible');
+  window.clearTimeout(showToast.timeout);
+  showToast.timeout = window.setTimeout(() => toast.classList.remove('is-visible'), 2200);
+}
+
+function pause(milliseconds) {
+  return new Promise(resolve => window.setTimeout(resolve, milliseconds));
+}
+
+async function focusTab(tabId) {
+  const id = Number(tabId);
+  if (!Number.isInteger(id)) return;
+  if (DEMO_MODE) {
+    state.tabs = state.tabs.map(tab => ({ ...tab, active: tab.id === id }));
+    renderOverview();
+    showToast('Switched to tab');
+    return;
+  }
+  try {
+    const tab = await chrome.tabs.get(id);
+    if (!parseAllowedTabUrl(tab.url)) return;
+    await chrome.windows.update(tab.windowId, { focused: true });
+    await chrome.tabs.update(id, { active: true });
+  } catch {
+    showToast('That tab is no longer available');
+    await refreshDashboard();
+  }
+}
+
+async function closeTab(tabId, card, message) {
+  const id = Number(tabId);
+  if (!Number.isInteger(id)) return;
+  card?.classList.add('is-leaving');
+  await pause(110);
+  if (DEMO_MODE) {
+    state.tabs = state.tabs.filter(tab => tab.id !== id);
+    renderOverview();
+    showToast(message || 'Tab closed');
+    return;
+  }
+  try {
+    await chrome.tabs.remove(id);
+    state.tabs = state.tabs.filter(tab => tab.id !== id);
+    renderOverview();
+    showToast(message || 'Tab closed');
+  } catch {
+    card?.classList.remove('is-leaving');
+    showToast('That tab is no longer available');
+    await refreshDashboard();
+  }
+}
+
+async function saveAndClose(tabId, card) {
+  const tab = state.tabs.find(item => item.id === Number(tabId));
+  if (!tab) return;
+  try {
+    const added = await saveForLater(tab);
+    renderSavedRail();
+    await closeTab(tabId, card, added ? 'Saved for later' : 'Already in saved tabs');
+  } catch {
+    showToast('Could not save this tab');
+  }
+}
+
+async function refreshDashboard(options = {}) {
+  const refreshButton = document.querySelector('[data-action="refresh"]');
+  refreshButton?.classList.add('is-refreshing');
+  try {
+    await loadDashboard();
+    renderOverview(options);
+    renderSavedRail();
+  } catch {
+    showToast('Could not refresh tabs');
+  } finally {
+    refreshButton?.classList.remove('is-refreshing');
+  }
+}
+
+async function captureAllPreviews() {
+  if (DEMO_MODE) {
+    showToast('Live previews are available in the installed extension');
+    return;
+  }
+  const button = document.querySelector('[data-action="capture-previews"]');
+  button?.setAttribute('disabled', '');
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'capture-all-previews' });
+    if (!result?.ok && !result?.alreadyRunning) throw new Error('Capture failed');
+    showToast(result?.alreadyRunning ? 'Preview capture is already running' : 'Capturing current tab views');
+  } catch {
+    button?.removeAttribute('disabled');
+    showToast('Could not start preview capture');
+  }
+}
+
+function focusRelativeCard(delta) {
+  const cards = [...document.querySelectorAll('.tab-card-main')];
+  if (!cards.length) return;
+  const current = cards.indexOf(document.activeElement);
+  const next = current === -1 ? 0 : (current + delta + cards.length) % cards.length;
+  cards[next].focus({ preventScroll: false });
+}
+
+function isTypingTarget(target) {
+  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
+}
+
+let refreshTimer;
+function scheduleRefresh() {
+  window.clearTimeout(refreshTimer);
+  refreshTimer = window.setTimeout(() => refreshDashboard(), REFRESH_DEBOUNCE_MS);
+}
+
+document.addEventListener('click', async event => {
+  const element = event.target.closest('[data-action]');
+  if (!element) return;
+  const action = element.dataset.action;
+  const card = element.closest('.tab-card');
+
+  if (action === 'focus-tab') await focusTab(element.dataset.tabId);
+  if (action === 'close-tab') {
+    event.stopPropagation();
+    await closeTab(element.dataset.tabId, card);
+  }
+  if (action === 'save-tab') {
+    event.stopPropagation();
+    await saveAndClose(element.dataset.tabId, card);
+  }
+  if (action === 'open-saved') setSavedRail(true);
+  if (action === 'close-saved') setSavedRail(false);
+  if (action === 'refresh') {
+    await refreshDashboard();
+    showToast('Tab overview refreshed');
+  }
+  if (action === 'capture-previews') await captureAllPreviews();
+  if (action === 'clear-search') {
+    state.query = '';
+    const search = document.getElementById('tabSearch');
+    search.value = '';
+    renderOverview();
+    search.focus();
+  }
+  if (action === 'complete-saved') {
+    await updateSavedTab(element.dataset.savedId, { completed: true, completedAt: new Date().toISOString() });
+    renderSavedRail();
+    showToast('Moved to archive');
+  }
+  if (action === 'dismiss-saved') {
+    await updateSavedTab(element.dataset.savedId, { dismissed: true });
+    renderSavedRail();
+    showToast('Removed from saved tabs');
+  }
+  if (action === 'toggle-archive') {
+    state.archiveOpen = !state.archiveOpen;
+    renderSavedRail();
   }
 });
 
+document.getElementById('tabSearch').addEventListener('input', event => {
+  state.query = event.target.value;
+  renderOverview();
+});
 
-/* ----------------------------------------------------------------
-   INITIALIZE
-   ---------------------------------------------------------------- */
-renderDashboard();
+document.addEventListener('keydown', event => {
+  const search = document.getElementById('tabSearch');
+  const typing = isTypingTarget(event.target);
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    search.focus();
+    search.select();
+    return;
+  }
+  if (!typing && event.key === '/') {
+    event.preventDefault();
+    search.focus();
+    return;
+  }
+  if (event.key === 'Escape') {
+    if (state.savedOpen) {
+      setSavedRail(false);
+      return;
+    }
+    if (search.value) {
+      state.query = '';
+      search.value = '';
+      renderOverview();
+    }
+    search.blur();
+    return;
+  }
+  if (!typing && ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(event.key)) {
+    event.preventDefault();
+    focusRelativeCard(event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1);
+  }
+});
+
+async function initialize() {
+  hydrateIcons();
+  await refreshDashboard({ animate: true });
+  if (!DEMO_MODE) {
+    chrome.tabs.onCreated.addListener(scheduleRefresh);
+    chrome.tabs.onRemoved.addListener(scheduleRefresh);
+    chrome.tabs.onUpdated.addListener(scheduleRefresh);
+    chrome.tabs.onActivated.addListener(scheduleRefresh);
+    chrome.tabs.onMoved.addListener(scheduleRefresh);
+    chrome.windows.onFocusChanged.addListener(scheduleRefresh);
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && changes.deferred) scheduleRefresh();
+      if (areaName === 'session' && changes.tabPreviews) {
+        state.previews = normalizePreviewStore(changes.tabPreviews.newValue);
+        renderOverview();
+      }
+      if (areaName === 'session' && changes.previewCaptureProgress) {
+        state.captureProgress = changes.previewCaptureProgress.newValue || null;
+        renderCaptureStatus();
+      }
+    });
+  }
+}
+
+initialize();

@@ -5,131 +5,101 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Tab Out</title>
 
-  <!-- Bunny Fonts is a privacy-focused, drop-in replacement for Google Fonts. -->
+  <!-- Bunny Fonts is a privacy-focused replacement for Google Fonts. -->
   <link rel="preconnect" href="https://fonts.bunny.net" crossorigin>
-  <link href="https://fonts.bunny.net/css?family=newsreader:300,400,500|dm-sans:300,400,500,600&display=swap" rel="stylesheet" referrerpolicy="no-referrer">
-
+  <link href="https://fonts.bunny.net/css?family=inter:400,500,600&display=swap" rel="stylesheet" referrerpolicy="no-referrer">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="container">
+  <div class="app-shell">
+    <header class="app-header">
+      <a class="brand" href="#overview" aria-label="Tab Out overview">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+        <span class="brand-copy">
+          <strong>Tab Out</strong>
+          <span id="headerStatus">Visual workspace</span>
+        </span>
+      </a>
 
-
-
-  <!-- ================================================================
-       HEADER — greeting on the left
-       ================================================================ -->
-  <header>
-    <div class="header-left">
-      <!-- "Good afternoon" — written by getGreeting() in app.js -->
-      <h1 id="greeting"></h1>
-      <!-- "Friday, April 4, 2026" — written by getDateDisplay() in app.js -->
-      <div class="date" id="dateDisplay"></div>
-    </div>
-  </header>
-
-  <!-- ================================================================
-       TAB OUT DUPES BANNER — appears when you have extra Tab Out tabs open
-       Hidden by default; app.js shows it when dupeTabOutCount > 1
-       ================================================================ -->
-  <div class="tab-cleanup-banner" id="tabOutDupeBanner" style="display:none">
-    <div class="tab-cleanup-left">
-      <div class="tab-cleanup-icon">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 0 1-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 0 1 1.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 0 0-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 0 1-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 0 0-3.375-3.375h-1.5a1.125 1.125 0 0 1-1.125-1.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H9.75" />
-        </svg>
+      <div class="header-actions">
+        <label class="search-control" for="tabSearch">
+          <span class="search-icon" data-icon="search" aria-hidden="true"></span>
+          <input id="tabSearch" type="search" autocomplete="off" spellcheck="false" placeholder="Search tabs">
+          <kbd>⌘K</kbd>
+        </label>
+        <button class="utility-button" type="button" data-action="open-saved" aria-controls="savedRail" aria-expanded="false">
+          <span data-icon="bookmark" aria-hidden="true"></span>
+          <span>Saved</span>
+          <span class="utility-count" id="savedCount">0</span>
+        </button>
+        <button class="utility-button capture-button" type="button" data-action="capture-previews" title="Capture a current screenshot for every tab">
+          <span data-icon="camera" aria-hidden="true"></span>
+          <span data-capture-label>Capture all</span>
+        </button>
+        <button class="icon-button" type="button" data-action="refresh" aria-label="Refresh tab overview" title="Refresh tab overview">
+          <span data-icon="refresh" aria-hidden="true"></span>
+        </button>
       </div>
-      <div class="tab-cleanup-text">
-        You have <strong id="tabOutDupeCount"></strong> Tab Out tabs open. Keep just this one?
-      </div>
-    </div>
-    <button class="tab-cleanup-btn" data-action="close-tabout-dupes">Close extras</button>
+    </header>
+
+    <main id="overview">
+      <section class="overview-heading" aria-labelledby="overviewTitle">
+        <div>
+          <p class="eyebrow" id="windowSummary">WORKSPACE</p>
+          <h1 id="overviewTitle">Every tab.<br><span>In view.</span></h1>
+        </div>
+        <p class="overview-copy" id="overviewMeta">A visual map of your open workspaces.</p>
+      </section>
+
+      <section class="window-list" id="windowList" aria-live="polite"></section>
+
+      <section class="empty-state" id="emptyState" hidden>
+        <span class="empty-icon" data-icon="layers" aria-hidden="true"></span>
+        <h2 id="emptyTitle">No tabs match that view.</h2>
+        <p id="emptyCopy">Try a different search, or open a new tab to start a fresh workspace.</p>
+        <button class="text-button" id="emptyClear" type="button" data-action="clear-search">Clear search</button>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <span id="footerStatus">Press <kbd>/</kbd> to search</span>
+      <span>Use <kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd> to move · <kbd>Esc</kbd> to clear</span>
+    </footer>
   </div>
 
-  <!-- ================================================================
-       MAIN CONTENT AREA — two-column layout
-       Left: open tabs (domain/mission cards)
-       Right: saved for later checklist
-       The right column only renders when it has items (JS controls this)
-       ================================================================ -->
-  <div class="dashboard-columns" id="dashboardColumns">
-
-    <!-- LEFT COLUMN: Open tabs -->
-    <div class="active-section" id="openTabsSection" style="display:none">
-      <div class="section-header">
-        <h2 id="openTabsSectionTitle">Right now</h2>
-        <div class="section-line"></div>
-        <div class="section-count" id="openTabsSectionCount"></div>
+  <button class="rail-backdrop" id="railBackdrop" type="button" data-action="close-saved" aria-label="Close saved tabs panel"></button>
+  <aside class="saved-rail" id="savedRail" aria-label="Saved tabs" aria-hidden="true">
+    <div class="rail-header">
+      <div>
+        <p class="eyebrow">READ LATER</p>
+        <h2>Saved tabs</h2>
       </div>
-      <div class="missions" id="openTabsMissions"></div>
+      <button class="icon-button" type="button" data-action="close-saved" aria-label="Close saved tabs" title="Close saved tabs">
+        <span data-icon="close" aria-hidden="true"></span>
+      </button>
     </div>
 
-    <!-- RIGHT COLUMN: Saved for Later checklist -->
-    <div class="deferred-column" id="deferredColumn" style="display:none">
-      <div class="section-header">
-        <h2>Saved for later</h2>
-        <div class="section-line"></div>
-        <div class="section-count" id="deferredCount"></div>
-      </div>
-
-      <!-- Active checklist items — injected by renderDeferredList() in app.js -->
-      <div class="deferred-list" id="deferredList"></div>
-
-      <!-- Empty state — shown when no active deferred tabs -->
-      <div class="deferred-empty" id="deferredEmpty" style="display:none">
-        Nothing saved. Living in the moment.
-      </div>
-
-      <!-- Archive section — collapsed by default -->
-      <div class="deferred-archive" id="deferredArchive" style="display:none">
-        <button class="archive-toggle" id="archiveToggle">
-          <svg class="archive-chevron" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" /></svg>
-          Archive
-          <span class="archive-count" id="archiveCount"></span>
-        </button>
-        <div class="archive-body" id="archiveBody" style="display:none">
-          <input type="text" class="archive-search" id="archiveSearch" placeholder="Search archived tabs...">
-          <div class="archive-list" id="archiveList"></div>
-        </div>
-      </div>
+    <div class="saved-list" id="savedList"></div>
+    <div class="saved-empty" id="savedEmpty" hidden>
+      <span data-icon="bookmark" aria-hidden="true"></span>
+      <p>Save a tab from any card to keep it close without keeping it open.</p>
     </div>
 
-  </div><!-- end .dashboard-columns -->
+    <section class="archive-section" id="archiveSection" hidden>
+      <button class="archive-toggle" type="button" data-action="toggle-archive" aria-expanded="false">
+        <span data-icon="archive" aria-hidden="true"></span>
+        Archive <span id="archiveCount"></span>
+        <span class="archive-caret" data-icon="chevron" aria-hidden="true"></span>
+      </button>
+      <div class="archive-list" id="archiveList" hidden></div>
+    </section>
+  </aside>
 
-  <!-- ================================================================
-       FOOTER — global stats + refresh control
-       ================================================================ -->
-  <footer>
-    <div class="footer-stats">
-      <div class="stat">
-        <div class="stat-num" id="statTabs">—</div>
-        <div class="stat-label">Open tabs</div>
-      </div>
-    </div>
-    <div class="last-refresh">
-      <span style="color: var(--muted); font-size: 11px;"><a href="https://github.com/zarazhangrui/tab-out" target="_top" rel="noopener noreferrer" style="color: var(--muted); text-decoration: underline; text-underline-offset: 2px;">Tab Out</a> by <a href="https://x.com/zarazhangrui" target="_top" rel="noopener noreferrer" style="color: var(--muted); text-decoration: underline; text-underline-offset: 2px;">Zara</a></span>
-    </div>
-  </footer>
+  <div class="toast" id="toast" role="status" aria-live="polite">
+    <span data-icon="check" aria-hidden="true"></span>
+    <span id="toastText"></span>
+  </div>
 
-</div><!-- end .container -->
-
-<!-- ================================================================
-     TOAST — floats above everything, used for action confirmations
-     Hidden by default via CSS (opacity:0, translateY)
-     ================================================================ -->
-<div class="toast" id="toast">
-  <!-- Checkmark circle icon (Heroicons outline) -->
-  <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-    <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
-  </svg>
-  <span id="toastText"></span>
-</div>
-
-<!-- Personal config (gitignored) — defines LOCAL_LANDING_PAGE_PATTERNS etc. -->
-<!-- If the file doesn't exist, that's fine — app.js uses sensible defaults. -->
-<script src="config.local.js"></script>
-
-<!-- Main dashboard logic — loads last so the DOM is ready -->
-<script src="app.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>

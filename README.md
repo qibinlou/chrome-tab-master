@@ -14,10 +14,7 @@ When a browser fills up with tabs, tiny favicons and similar page titles make it
 <p align="center"><em>With many tabs open, the tab strip alone makes visual context hard to recover.</em></p>
 
 <p align="center">
-  <video controls muted loop playsinline width="100%">
-    <source src="./demo.mp4" type="video/mp4" />
-    <a href="./demo.mp4">Watch the Tab Out demo</a>
-  </video>
+  <img src="./demo.webp" alt="Animated Tab Out demo showing a visual overview of open tabs" width="100%" />
 </p>
 
 Tab Out is a Chrome extension that replaces your new tab page with a visual overview of everything you have open. Each card uses a real screenshot of that tab whenever one is available, so similarly titled YouTube, docs, or dashboard tabs are genuinely distinguishable.

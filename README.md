@@ -14,8 +14,9 @@ When a browser fills up with tabs, tiny favicons and similar page titles make it
 <p align="center"><em>With many tabs open, the tab strip alone makes visual context hard to recover.</em></p>
 
 <p align="center">
-  <video src="./demo.mov" controls muted loop playsinline width="100%">
-    <a href="./demo.mov">Watch the Tab Out demo</a>
+  <video controls muted loop playsinline width="100%">
+    <source src="./demo.mp4" type="video/mp4" />
+    <a href="./demo.mp4">Watch the Tab Out demo</a>
   </video>
 </p>
 

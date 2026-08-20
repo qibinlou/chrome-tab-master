@@ -15,6 +15,147 @@
 
 'use strict';
 
+/* ----------------------------------------------------------------
+   PRIVACY + SECURITY BOUNDARIES
+
+   Tab URLs and titles come from Chrome or extension storage, so treat
+   them as untrusted data before putting them in the DOM or navigating.
+   ---------------------------------------------------------------- */
+
+const ALLOWED_TAB_PROTOCOLS = new Set(['http:', 'https:', 'file:']);
+const MAX_SAVED_TITLE_LENGTH = 500;
+
+function parseAllowedTabUrl(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+
+  try {
+    const parsed = new URL(value);
+    return ALLOWED_TAB_PROTOCOLS.has(parsed.protocol) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeSavedTab(value) {
+  if (!value || typeof value !== 'object') return null;
+
+  const parsedUrl = parseAllowedTabUrl(value.url);
+  if (!parsedUrl) return null;
+
+  const title = typeof value.title === 'string'
+    ? value.title.slice(0, MAX_SAVED_TITLE_LENGTH)
+    : parsedUrl.toString();
+
+  return {
+    id: typeof value.id === 'string' || typeof value.id === 'number'
+      ? String(value.id)
+      : '',
+    url: parsedUrl.toString(),
+    title,
+    savedAt: typeof value.savedAt === 'string' ? value.savedAt : '',
+    completed: value.completed === true,
+    dismissed: value.dismissed === true,
+    ...(typeof value.completedAt === 'string' ? { completedAt: value.completedAt } : {}),
+  };
+}
+
+function createSavedTabId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function isPrivateOrLocalHostname(hostname) {
+  const host = (hostname || '').toLowerCase().replace(/\.$/, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
+      host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.test') || host.endsWith('.invalid')) {
+    return true;
+  }
+
+  // Avoid sending RFC 1918, loopback, link-local, and documentation IPv4 hosts
+  // to a third-party favicon service.
+  const octets = host.split('.').map(Number);
+  if (octets.length === 4 && octets.every(Number.isInteger) && octets.every(n => n >= 0 && n <= 255)) {
+    return octets[0] === 10 || octets[0] === 127 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168) ||
+      (octets[0] === 169 && octets[1] === 254) ||
+      (octets[0] === 192 && octets[1] === 0 && octets[2] === 2) ||
+      (octets[0] === 198 && octets[1] === 51 && octets[2] === 100) ||
+      (octets[0] === 203 && octets[1] === 0 && octets[2] === 113);
+  }
+
+  return host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:');
+}
+
+function getFaviconUrl(value) {
+  const parsed = parseAllowedTabUrl(value);
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol) ||
+      isPrivateOrLocalHostname(parsed.hostname)) {
+    return '';
+  }
+
+  // DuckDuckGo receives only a public hostname, never the full tab URL.
+  return `https://icons.duckduckgo.com/ip3/${encodeURIComponent(parsed.hostname)}.ico`;
+}
+
+function addFavicon(parent, value, className = 'chip-favicon') {
+  const faviconUrl = getFaviconUrl(value);
+  if (!faviconUrl) return;
+
+  const image = document.createElement('img');
+  image.className = className;
+  image.alt = '';
+  image.loading = 'lazy';
+  image.referrerPolicy = 'no-referrer';
+  image.src = faviconUrl;
+  image.addEventListener('error', () => image.remove(), { once: true });
+  parent.appendChild(image);
+}
+
+function appendText(parent, className, value) {
+  const element = document.createElement('span');
+  if (className) element.className = className;
+  element.textContent = value == null ? '' : String(value);
+  parent.appendChild(element);
+  return element;
+}
+
+function makeIcon(name, strokeWidth = 2) {
+  const paths = {
+    tabs: 'M3 8.25V18a2.25 2.25 0 0 0 2.25 2.25h13.5A2.25 2.25 0 0 0 21 18V8.25m-18 0V6a2.25 2.25 0 0 1 2.25-2.25h13.5A2.25 2.25 0 0 1 21 6v2.25m-18 0h18',
+    close: 'M6 18 18 6M6 6l12 12',
+    archive: 'M20.25 7.5l-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m6 4.125l2.25 2.25m0 0l2.25 2.25M12 13.875l2.25-2.25M12 13.875l-2.25 2.25M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z',
+    focus: 'm4.5 19.5 15-15m0 0H8.25m11.25 0v11.25',
+    bookmark: 'M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z',
+    check: 'm4.5 12.75 6 6 9-13.5',
+  };
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('stroke-width', String(strokeWidth));
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  path.setAttribute('d', paths[name] || '');
+  svg.appendChild(path);
+  return svg;
+}
+
+function makeButton(className, action, label, iconName, strokeWidth = 2) {
+  const button = document.createElement('button');
+  button.className = className;
+  button.type = 'button';
+  button.dataset.action = action;
+  button.title = label;
+  if (iconName) button.appendChild(makeIcon(iconName, strokeWidth));
+  return button;
+}
+
 
 /* ----------------------------------------------------------------
    CHROME TABS — Direct API Access
@@ -70,23 +211,20 @@ async function closeTabsByUrls(urls) {
   const exactUrls = new Set();
 
   for (const u of urls) {
-    if (u.startsWith('file://')) {
-      exactUrls.add(u);
-    } else {
-      try { targetHostnames.push(new URL(u).hostname); }
-      catch { /* skip unparseable */ }
-    }
+    const parsed = parseAllowedTabUrl(u);
+    if (!parsed) continue;
+    if (parsed.protocol === 'file:') exactUrls.add(parsed.toString());
+    else if (parsed.hostname) targetHostnames.push(parsed.hostname);
   }
 
   const allTabs = await chrome.tabs.query({});
   const toClose = allTabs
     .filter(tab => {
       const tabUrl = tab.url || '';
-      if (tabUrl.startsWith('file://') && exactUrls.has(tabUrl)) return true;
-      try {
-        const tabHostname = new URL(tabUrl).hostname;
-        return tabHostname && targetHostnames.includes(tabHostname);
-      } catch { return false; }
+      const parsed = parseAllowedTabUrl(tabUrl);
+      if (!parsed) return false;
+      if (parsed.protocol === 'file:' && exactUrls.has(parsed.toString())) return true;
+      return parsed.hostname && targetHostnames.includes(parsed.hostname);
     })
     .map(tab => tab.id);
 
@@ -102,9 +240,9 @@ async function closeTabsByUrls(urls) {
  */
 async function closeTabsExact(urls) {
   if (!urls || urls.length === 0) return;
-  const urlSet = new Set(urls);
+  const urlSet = new Set(urls.map(parseAllowedTabUrl).filter(Boolean).map(url => url.toString()));
   const allTabs = await chrome.tabs.query({});
-  const toClose = allTabs.filter(t => urlSet.has(t.url)).map(t => t.id);
+  const toClose = allTabs.filter(t => urlSet.has(parseAllowedTabUrl(t.url)?.toString())).map(t => t.id);
   if (toClose.length > 0) await chrome.tabs.remove(toClose);
   await fetchOpenTabs();
 }
@@ -116,17 +254,19 @@ async function closeTabsExact(urls) {
  * then hostname fallback). Also brings the window to the front.
  */
 async function focusTab(url) {
-  if (!url) return;
+  const parsedUrl = parseAllowedTabUrl(url);
+  if (!parsedUrl) return;
+  const safeUrl = parsedUrl.toString();
   const allTabs = await chrome.tabs.query({});
   const currentWindow = await chrome.windows.getCurrent();
 
   // Try exact URL match first
-  let matches = allTabs.filter(t => t.url === url);
+  let matches = allTabs.filter(t => t.url === safeUrl);
 
   // Fall back to hostname match
   if (matches.length === 0) {
     try {
-      const targetHost = new URL(url).hostname;
+      const targetHost = parsedUrl.hostname;
       matches = allTabs.filter(t => {
         try { return new URL(t.url).hostname === targetHost; }
         catch { return false; }
@@ -154,7 +294,9 @@ async function closeDuplicateTabs(urls, keepOne = true) {
   const toClose = [];
 
   for (const url of urls) {
-    const matching = allTabs.filter(t => t.url === url);
+    const safeUrl = parseAllowedTabUrl(url)?.toString();
+    if (!safeUrl) continue;
+    const matching = allTabs.filter(t => t.url === safeUrl);
     if (keepOne) {
       const keep = matching.find(t => t.active) || matching[0];
       for (const tab of matching) {
@@ -226,16 +368,24 @@ async function closeTabOutDupes() {
  * @param {{ url: string, title: string }} tab
  */
 async function saveTabForLater(tab) {
+  const parsedUrl = parseAllowedTabUrl(tab && tab.url);
+  if (!parsedUrl) throw new Error('Unsupported tab URL');
+
   const { deferred = [] } = await chrome.storage.local.get('deferred');
-  deferred.push({
-    id:        Date.now().toString(),
-    url:       tab.url,
-    title:     tab.title,
+  const savedTab = {
+    id:        createSavedTabId(),
+    url:       parsedUrl.toString(),
+    title:     typeof tab.title === 'string'
+      ? tab.title.slice(0, MAX_SAVED_TITLE_LENGTH)
+      : parsedUrl.toString(),
     savedAt:   new Date().toISOString(),
     completed: false,
     dismissed: false,
-  });
-  await chrome.storage.local.set({ deferred });
+  };
+  const existing = Array.isArray(deferred)
+    ? deferred.map(normalizeSavedTab).filter(Boolean)
+    : [];
+  await chrome.storage.local.set({ deferred: [...existing, savedTab] });
 }
 
 /**
@@ -247,7 +397,10 @@ async function saveTabForLater(tab) {
  */
 async function getSavedTabs() {
   const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const visible = deferred.filter(t => !t.dismissed);
+  const visible = (Array.isArray(deferred) ? deferred : [])
+    .map(normalizeSavedTab)
+    .filter(Boolean)
+    .filter(t => !t.dismissed);
   return {
     active:   visible.filter(t => !t.completed),
     archived: visible.filter(t => t.completed),
@@ -261,7 +414,7 @@ async function getSavedTabs() {
  */
 async function checkOffSavedTab(id) {
   const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const tab = deferred.find(t => t.id === id);
+  const tab = Array.isArray(deferred) && deferred.find(t => String(t.id) === String(id));
   if (tab) {
     tab.completed = true;
     tab.completedAt = new Date().toISOString();
@@ -276,7 +429,7 @@ async function checkOffSavedTab(id) {
  */
 async function dismissSavedTab(id) {
   const { deferred = [] } = await chrome.storage.local.get('deferred');
-  const tab = deferred.find(t => t.id === id);
+  const tab = Array.isArray(deferred) && deferred.find(t => String(t.id) === String(id));
   if (tab) {
     tab.dismissed = true;
     await chrome.storage.local.set({ deferred });
@@ -454,17 +607,16 @@ function checkAndShowEmptyState() {
   const remaining = missionsEl.querySelectorAll('.mission-card:not(.closing)').length;
   if (remaining > 0) return;
 
-  missionsEl.innerHTML = `
-    <div class="missions-empty-state">
-      <div class="empty-checkmark">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-        </svg>
-      </div>
-      <div class="empty-title">Inbox zero, but for tabs.</div>
-      <div class="empty-subtitle">You're free.</div>
-    </div>
-  `;
+  missionsEl.replaceChildren();
+  const emptyState = document.createElement('div');
+  emptyState.className = 'missions-empty-state';
+  const checkmark = document.createElement('div');
+  checkmark.className = 'empty-checkmark';
+  checkmark.appendChild(makeIcon('check', 1.5));
+  emptyState.appendChild(checkmark);
+  appendText(emptyState, 'empty-title', 'Inbox zero, but for tabs.');
+  appendText(emptyState, 'empty-subtitle', "You're free.");
+  missionsEl.appendChild(emptyState);
 
   const countEl = document.getElementById('openTabsSectionCount');
   if (countEl) countEl.textContent = '0 domains';
@@ -693,17 +845,6 @@ function smartTitle(title, url) {
 
 
 /* ----------------------------------------------------------------
-   SVG ICON STRINGS
-   ---------------------------------------------------------------- */
-const ICONS = {
-  tabs:    `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M3 8.25V18a2.25 2.25 0 0 0 2.25 2.25h13.5A2.25 2.25 0 0 0 21 18V8.25m-18 0V6a2.25 2.25 0 0 1 2.25-2.25h13.5A2.25 2.25 0 0 1 21 6v2.25m-18 0h18" /></svg>`,
-  close:   `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>`,
-  archive: `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m6 4.125l2.25 2.25m0 0l2.25 2.25M12 13.875l2.25-2.25M12 13.875l-2.25 2.25M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z" /></svg>`,
-  focus:   `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 19.5 15-15m0 0H8.25m11.25 0v11.25" /></svg>`,
-};
-
-
-/* ----------------------------------------------------------------
    IN-MEMORY STORE FOR OPEN-TAB GROUPS
    ---------------------------------------------------------------- */
 let domainGroups = [];
@@ -758,35 +899,50 @@ function checkTabOutDupes() {
    ---------------------------------------------------------------- */
 
 function buildOverflowChips(hiddenTabs, urlCounts = {}) {
-  const hiddenChips = hiddenTabs.map(tab => {
-    const label    = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), '');
-    const count    = urlCounts[tab.url] || 1;
-    const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-    const chipClass = count > 1 ? ' chip-has-dupes' : '';
-    const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-    const safeTitle = label.replace(/"/g, '&quot;');
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-    return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
-      ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
-      <span class="chip-text">${label}</span>${dupeTag}
-      <div class="chip-actions">
-        <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
-        </button>
-        <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-        </button>
-      </div>
-    </div>`;
-  }).join('');
+  const fragment = document.createDocumentFragment();
+  const hiddenContainer = document.createElement('div');
+  hiddenContainer.className = 'page-chips-overflow';
+  hiddenContainer.style.display = 'none';
+  hiddenTabs.forEach(tab => {
+    const chip = createPageChip(tab, urlCounts);
+    if (chip) hiddenContainer.appendChild(chip);
+  });
+  fragment.appendChild(hiddenContainer);
 
-  return `
-    <div class="page-chips-overflow" style="display:none">${hiddenChips}</div>
-    <div class="page-chip page-chip-overflow clickable" data-action="expand-chips">
-      <span class="chip-text">+${hiddenTabs.length} more</span>
-    </div>`;
+  const expandChip = document.createElement('div');
+  expandChip.className = 'page-chip page-chip-overflow clickable';
+  expandChip.dataset.action = 'expand-chips';
+  appendText(expandChip, 'chip-text', `+${hiddenTabs.length} more`);
+  fragment.appendChild(expandChip);
+  return fragment;
+}
+
+function createPageChip(tab, urlCounts = {}) {
+  const parsedUrl = parseAllowedTabUrl(tab && tab.url);
+  if (!parsedUrl) return null;
+
+  const url = parsedUrl.toString();
+  const label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), url), '');
+  const count = urlCounts[tab.url] || 1;
+  const chip = document.createElement('div');
+  chip.className = `page-chip clickable${count > 1 ? ' chip-has-dupes' : ''}`;
+  chip.dataset.action = 'focus-tab';
+  chip.dataset.tabUrl = url;
+  chip.title = label;
+  addFavicon(chip, url);
+  appendText(chip, 'chip-text', label);
+  if (count > 1) appendText(chip, 'chip-dupe-badge', `(${count}x)`);
+
+  const actions = document.createElement('div');
+  actions.className = 'chip-actions';
+  const saveButton = makeButton('chip-action chip-save', 'defer-single-tab', 'Save for later', 'bookmark');
+  saveButton.dataset.tabUrl = url;
+  saveButton.dataset.tabTitle = label;
+  const closeButton = makeButton('chip-action chip-close', 'close-single-tab', 'Close this tab', 'close', 2.5);
+  closeButton.dataset.tabUrl = url;
+  actions.append(saveButton, closeButton);
+  chip.appendChild(actions);
+  return chip;
 }
 
 
@@ -813,17 +969,6 @@ function renderDomainCard(group) {
   const hasDupes   = dupeUrls.length > 0;
   const totalExtras = dupeUrls.reduce((s, [, c]) => s + c - 1, 0);
 
-  const tabBadge = `<span class="open-tabs-badge">
-    ${ICONS.tabs}
-    ${tabCount} tab${tabCount !== 1 ? 's' : ''} open
-  </span>`;
-
-  const dupeBadge = hasDupes
-    ? `<span class="open-tabs-badge" style="color:var(--accent-amber);background:rgba(200,113,58,0.08);">
-        ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}
-      </span>`
-    : '';
-
   // Deduplicate for display: show each URL once, with (Nx) badge if duped
   const seen = new Set();
   const uniqueTabs = [];
@@ -834,66 +979,62 @@ function renderDomainCard(group) {
   const visibleTabs = uniqueTabs.slice(0, 8);
   const extraCount  = uniqueTabs.length - visibleTabs.length;
 
-  const pageChips = visibleTabs.map(tab => {
-    let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), group.domain);
-    // For localhost tabs, prepend port number so you can tell projects apart
-    try {
-      const parsed = new URL(tab.url);
-      if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
-    } catch {}
-    const count    = urlCounts[tab.url];
-    const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-    const chipClass = count > 1 ? ' chip-has-dupes' : '';
-    const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-    const safeTitle = label.replace(/"/g, '&quot;');
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-    return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
-      ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
-      <span class="chip-text">${label}</span>${dupeTag}
-      <div class="chip-actions">
-        <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
-        </button>
-        <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-        </button>
-      </div>
-    </div>`;
-  }).join('') + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts) : '');
+  const card = document.createElement('div');
+  card.className = `mission-card domain-card ${hasDupes ? 'has-amber-bar' : 'has-neutral-bar'}`;
+  card.dataset.domainId = stableId;
 
-  let actionsHtml = `
-    <button class="action-btn close-tabs" data-action="close-domain-tabs" data-domain-id="${stableId}">
-      ${ICONS.close}
-      Close all ${tabCount} tab${tabCount !== 1 ? 's' : ''}
-    </button>`;
+  const statusBar = document.createElement('div');
+  statusBar.className = 'status-bar';
+  const content = document.createElement('div');
+  content.className = 'mission-content';
+  const top = document.createElement('div');
+  top.className = 'mission-top';
+  appendText(top, 'mission-name', isLanding ? 'Homepages' : (group.label || friendlyDomain(group.domain)));
+
+  const tabBadge = document.createElement('span');
+  tabBadge.className = 'open-tabs-badge';
+  tabBadge.appendChild(makeIcon('tabs'));
+  tabBadge.appendChild(document.createTextNode(`${tabCount} tab${tabCount !== 1 ? 's' : ''} open`));
+  top.appendChild(tabBadge);
 
   if (hasDupes) {
-    const dupeUrlsEncoded = dupeUrls.map(([url]) => encodeURIComponent(url)).join(',');
-    actionsHtml += `
-      <button class="action-btn" data-action="dedup-keep-one" data-dupe-urls="${dupeUrlsEncoded}">
-        Close ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}
-      </button>`;
+    const dupeBadge = document.createElement('span');
+    dupeBadge.className = 'open-tabs-badge';
+    dupeBadge.style.color = 'var(--accent-amber)';
+    dupeBadge.style.background = 'rgba(200,113,58,0.08)';
+    dupeBadge.textContent = `${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}`;
+    top.appendChild(dupeBadge);
   }
 
-  return `
-    <div class="mission-card domain-card ${hasDupes ? 'has-amber-bar' : 'has-neutral-bar'}" data-domain-id="${stableId}">
-      <div class="status-bar"></div>
-      <div class="mission-content">
-        <div class="mission-top">
-          <span class="mission-name">${isLanding ? 'Homepages' : (group.label || friendlyDomain(group.domain))}</span>
-          ${tabBadge}
-          ${dupeBadge}
-        </div>
-        <div class="mission-pages">${pageChips}</div>
-        <div class="actions">${actionsHtml}</div>
-      </div>
-      <div class="mission-meta">
-        <div class="mission-page-count">${tabCount}</div>
-        <div class="mission-page-label">tabs</div>
-      </div>
-    </div>`;
+  const pages = document.createElement('div');
+  pages.className = 'mission-pages';
+  visibleTabs.forEach(tab => {
+    const chip = createPageChip(tab, urlCounts);
+    if (chip) pages.appendChild(chip);
+  });
+  if (extraCount > 0) pages.appendChild(buildOverflowChips(uniqueTabs.slice(8), urlCounts));
+
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  const closeButton = makeButton('action-btn close-tabs', 'close-domain-tabs', '', 'close');
+  closeButton.dataset.domainId = stableId;
+  closeButton.appendChild(document.createTextNode(`Close all ${tabCount} tab${tabCount !== 1 ? 's' : ''}`));
+  actions.appendChild(closeButton);
+
+  if (hasDupes) {
+    const dedupButton = makeButton('action-btn', 'dedup-keep-one', '', null);
+    dedupButton.dataset.dupeUrls = dupeUrls.map(([url]) => encodeURIComponent(url)).join(',');
+    dedupButton.appendChild(document.createTextNode(`Close ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}`));
+    actions.appendChild(dedupButton);
+  }
+
+  content.append(top, pages, actions);
+  const meta = document.createElement('div');
+  meta.className = 'mission-meta';
+  appendText(meta, 'mission-page-count', tabCount);
+  appendText(meta, 'mission-page-label', 'tabs');
+  card.append(statusBar, content, meta);
+  return card;
 }
 
 
@@ -933,7 +1074,7 @@ async function renderDeferredColumn() {
     // Render active checklist items
     if (active.length > 0) {
       countEl.textContent = `${active.length} item${active.length !== 1 ? 's' : ''}`;
-      list.innerHTML = active.map(item => renderDeferredItem(item)).join('');
+      list.replaceChildren(...active.map(renderDeferredItem));
       list.style.display = 'block';
       empty.style.display = 'none';
     } else {
@@ -945,7 +1086,7 @@ async function renderDeferredColumn() {
     // Render archive section
     if (archived.length > 0) {
       archiveCountEl.textContent = `(${archived.length})`;
-      archiveList.innerHTML = archived.map(item => renderArchiveItem(item)).join('');
+      archiveList.replaceChildren(...archived.map(renderArchiveItem));
       archiveEl.style.display = 'block';
     } else {
       archiveEl.style.display = 'none';
@@ -965,26 +1106,38 @@ async function renderDeferredColumn() {
  */
 function renderDeferredItem(item) {
   let domain = '';
-  try { domain = new URL(item.url).hostname.replace(/^www\./, ''); } catch {}
-  const faviconUrl = `https://www.google.com/s2/favicons?domain=${domain}&sz=16`;
+  const parsedUrl = parseAllowedTabUrl(item.url);
+  if (parsedUrl) domain = parsedUrl.hostname.replace(/^www\./, '');
   const ago = timeAgo(item.savedAt);
 
-  return `
-    <div class="deferred-item" data-deferred-id="${item.id}">
-      <input type="checkbox" class="deferred-checkbox" data-action="check-deferred" data-deferred-id="${item.id}">
-      <div class="deferred-info">
-        <a href="${item.url}" target="_blank" rel="noopener" class="deferred-title" title="${(item.title || '').replace(/"/g, '&quot;')}">
-          <img src="${faviconUrl}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px" onerror="this.style.display='none'">${item.title || item.url}
-        </a>
-        <div class="deferred-meta">
-          <span>${domain}</span>
-          <span>${ago}</span>
-        </div>
-      </div>
-      <button class="deferred-dismiss" data-action="dismiss-deferred" data-deferred-id="${item.id}" title="Dismiss">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-      </button>
-    </div>`;
+  const row = document.createElement('div');
+  row.className = 'deferred-item';
+  row.dataset.deferredId = item.id;
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.className = 'deferred-checkbox';
+  checkbox.dataset.action = 'check-deferred';
+  checkbox.dataset.deferredId = item.id;
+  const info = document.createElement('div');
+  info.className = 'deferred-info';
+  const link = document.createElement('a');
+  link.className = 'deferred-title';
+  link.href = parsedUrl.toString();
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.referrerPolicy = 'no-referrer';
+  link.title = item.title || item.url;
+  addFavicon(link, item.url, 'deferred-favicon');
+  link.appendChild(document.createTextNode(item.title || item.url));
+  const meta = document.createElement('div');
+  meta.className = 'deferred-meta';
+  appendText(meta, '', domain);
+  appendText(meta, '', ago);
+  info.append(link, meta);
+  const dismiss = makeButton('deferred-dismiss', 'dismiss-deferred', 'Dismiss', 'close');
+  dismiss.dataset.deferredId = item.id;
+  row.append(checkbox, info, dismiss);
+  return row;
 }
 
 /**
@@ -994,13 +1147,23 @@ function renderDeferredItem(item) {
  */
 function renderArchiveItem(item) {
   const ago = item.completedAt ? timeAgo(item.completedAt) : timeAgo(item.savedAt);
-  return `
-    <div class="archive-item">
-      <a href="${item.url}" target="_blank" rel="noopener" class="archive-item-title" title="${(item.title || '').replace(/"/g, '&quot;')}">
-        ${item.title || item.url}
-      </a>
-      <span class="archive-item-date">${ago}</span>
-    </div>`;
+  const parsedUrl = parseAllowedTabUrl(item.url);
+  if (!parsedUrl) return document.createDocumentFragment();
+  const row = document.createElement('div');
+  row.className = 'archive-item';
+  const link = document.createElement('a');
+  link.className = 'archive-item-title';
+  link.href = parsedUrl.toString();
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.referrerPolicy = 'no-referrer';
+  link.title = item.title || item.url;
+  link.textContent = item.title || item.url;
+  const date = document.createElement('span');
+  date.className = 'archive-item-date';
+  date.textContent = ago;
+  row.append(link, date);
+  return row;
 }
 
 
@@ -1041,7 +1204,7 @@ async function renderStaticDashboard() {
     { hostname: 'github.com',          pathExact: ['/'] },
     { hostname: 'www.youtube.com',     pathExact: ['/'] },
     // Merge personal patterns from config.local.js (if it exists)
-    ...(typeof LOCAL_LANDING_PAGE_PATTERNS !== 'undefined' ? LOCAL_LANDING_PAGE_PATTERNS : []),
+    ...(Array.isArray(globalThis.LOCAL_LANDING_PAGE_PATTERNS) ? globalThis.LOCAL_LANDING_PAGE_PATTERNS : []),
   ];
 
   function isLandingPage(url) {
@@ -1068,7 +1231,7 @@ async function renderStaticDashboard() {
   const landingTabs = [];
 
   // Custom group rules from config.local.js (if any)
-  const customGroups = typeof LOCAL_CUSTOM_GROUPS !== 'undefined' ? LOCAL_CUSTOM_GROUPS : [];
+  const customGroups = Array.isArray(globalThis.LOCAL_CUSTOM_GROUPS) ? globalThis.LOCAL_CUSTOM_GROUPS : [];
 
   // Check if a URL matches a custom group rule; returns the rule or null
   function matchCustomGroup(url) {
@@ -1150,8 +1313,17 @@ async function renderStaticDashboard() {
 
   if (domainGroups.length > 0 && openTabsSection) {
     if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
-    openTabsSectionCount.innerHTML = `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
-    openTabsMissionsEl.innerHTML = domainGroups.map(g => renderDomainCard(g)).join('');
+    openTabsSectionCount.replaceChildren();
+    openTabsSectionCount.appendChild(document.createTextNode(`${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} `));
+    const separator = document.createElement('span');
+    separator.textContent = '·';
+    openTabsSectionCount.append(separator, document.createTextNode(' '));
+    const closeAllButton = makeButton('action-btn close-tabs', 'close-all-open-tabs', '', 'close');
+    closeAllButton.style.fontSize = '11px';
+    closeAllButton.style.padding = '3px 10px';
+    closeAllButton.appendChild(document.createTextNode(`Close all ${realTabs.length} tabs`));
+    openTabsSectionCount.appendChild(closeAllButton);
+    openTabsMissionsEl.replaceChildren(...domainGroups.map(renderDomainCard));
     openTabsSection.style.display = 'block';
   } else if (openTabsSection) {
     openTabsSection.style.display = 'none';
@@ -1217,7 +1389,7 @@ document.addEventListener('click', async (e) => {
   // ---- Focus a specific tab ----
   if (action === 'focus-tab') {
     const tabUrl = actionEl.dataset.tabUrl;
-    if (tabUrl) await focusTab(tabUrl);
+    if (parseAllowedTabUrl(tabUrl)) await focusTab(tabUrl);
     return;
   }
 
@@ -1225,7 +1397,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'close-single-tab') {
     e.stopPropagation(); // don't trigger parent chip's focus-tab
     const tabUrl = actionEl.dataset.tabUrl;
-    if (!tabUrl) return;
+    if (!parseAllowedTabUrl(tabUrl)) return;
 
     // Close the tab in Chrome directly
     const allTabs = await chrome.tabs.query({});
@@ -1269,7 +1441,7 @@ document.addEventListener('click', async (e) => {
     e.stopPropagation();
     const tabUrl   = actionEl.dataset.tabUrl;
     const tabTitle = actionEl.dataset.tabTitle || tabUrl;
-    if (!tabUrl) return;
+    if (!parseAllowedTabUrl(tabUrl)) return;
 
     // Save to chrome.storage.local
     try {
@@ -1458,7 +1630,7 @@ document.addEventListener('input', async (e) => {
 
     if (q.length < 2) {
       // Show all archived items
-      archiveList.innerHTML = archived.map(item => renderArchiveItem(item)).join('');
+      archiveList.replaceChildren(...archived.map(renderArchiveItem));
       return;
     }
 
@@ -1468,8 +1640,15 @@ document.addEventListener('input', async (e) => {
       (item.url  || '').toLowerCase().includes(q)
     );
 
-    archiveList.innerHTML = results.map(item => renderArchiveItem(item)).join('')
-      || '<div style="font-size:12px;color:var(--muted);padding:8px 0">No results</div>';
+    archiveList.replaceChildren(...results.map(renderArchiveItem));
+    if (results.length === 0) {
+      const emptyResults = document.createElement('div');
+      emptyResults.style.fontSize = '12px';
+      emptyResults.style.color = 'var(--muted)';
+      emptyResults.style.padding = '8px 0';
+      emptyResults.textContent = 'No results';
+      archiveList.appendChild(emptyResults);
+    }
   } catch (err) {
     console.warn('[tab-out] Archive search failed:', err);
   }

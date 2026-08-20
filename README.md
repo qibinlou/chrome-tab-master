@@ -2,7 +2,26 @@
 
 **Keep tabs on your tabs.**
 
+## Why Tab Out?
+
+When a browser fills up with tabs, tiny favicons and similar page titles make it difficult to find the page you actually need. The screenshots below show that problem; the demo shows how Tab Out turns the tab bar into a visual, window-aware overview.
+
+<p align="center">
+  <img src="./sceenshot-1.png" alt="A browser window with many open tabs and a long-form article in the active tab" width="49%" />
+  <img src="./sceenshot-2.png" alt="A browser window with many open tabs and Hacker News in the active tab" width="49%" />
+</p>
+
+<p align="center"><em>With many tabs open, the tab strip alone makes visual context hard to recover.</em></p>
+
+<p align="center">
+  <video src="./demo.mov" controls muted loop playsinline width="100%">
+    <a href="./demo.mov">Watch the Tab Out demo</a>
+  </video>
+</p>
+
 Tab Out is a Chrome extension that replaces your new tab page with a visual overview of everything you have open. Each card uses a real screenshot of that tab whenever one is available, so similarly titled YouTube, docs, or dashboard tabs are genuinely distinguishable.
+
+This fork is maintained at [github.com/qibinlou/chrome-tab-master](https://github.com/qibinlou/chrome-tab-master).
 
 No server. No account. No analytics. Just a Chrome extension with privacy-conscious font and favicon providers.
 
@@ -13,7 +32,7 @@ No server. No account. No analytics. Just a Chrome extension with privacy-consci
 Send your coding agent (Claude Code, Codex, etc.) this repo and say **"install this"**:
 
 ```
-https://github.com/zarazhangrui/tab-out
+https://github.com/qibinlou/chrome-tab-master
 ```
 
 The agent will walk you through it. Takes about 1 minute.
@@ -43,7 +62,7 @@ The agent will walk you through it. Takes about 1 minute.
 **1. Clone the repo**
 
 ```bash
-git clone https://github.com/zarazhangrui/tab-out.git
+git clone https://github.com/qibinlou/chrome-tab-master.git
 ```
 
 **2. Load the Chrome extension**
@@ -73,7 +92,7 @@ You open a new tab or click the Tab Out toolbar icon
 
 Everything runs inside the Chrome extension. There is no backend, account, analytics, or remotely hosted code. Saved tabs are stored in `chrome.storage.local`; screenshot previews are compressed and kept only in `chrome.storage.session`, so they clear on browser restart or extension reload. Tab Out requests Chrome’s `<all_urls>` host access solely to capture the currently visible page after a tab activates and to support the explicit Capture all action. The dashboard uses Bunny Fonts for typography and DuckDuckGo's favicon service for public-site icons; those providers may receive their respective resource requests. Local and private hostnames use no remote favicon request.
 
----
+---«
 
 ## Tech stack
 
@@ -87,10 +106,12 @@ Everything runs inside the Chrome extension. There is no backend, account, analy
 
 ---
 
+## Credits
+
+Maintained by [Leo](https://www.louqibin.me).
+
+Forked from [Zara Zhang](https://x.com/zarazhangrui).
+
 ## License
 
 MIT
-
----
-
-Built by [Zara](https://x.com/zarazhangrui)

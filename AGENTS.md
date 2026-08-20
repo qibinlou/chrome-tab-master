@@ -1,5 +1,9 @@
 # Tab Out — Agent Guide
 
+Repository: [github.com/qibinlou/chrome-tab-master](https://github.com/qibinlou/chrome-tab-master)
+
+This fork is maintained by Qibin Lou and preserves credit to the original author, Zara Zhang.
+
 ## Product and scope
 
 Tab Out is a local-first Chrome Manifest V3 extension that replaces the new-tab page with a real-preview overview of open tabs.

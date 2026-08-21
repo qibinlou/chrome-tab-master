@@ -51,7 +51,7 @@ The agent will walk you through it. Takes about 1 minute.
 - **Window-aware layout** keeps related workspaces spatially separate
 - **Keyboard navigation** supports search, Escape to clear, and arrow-key movement between cards
 - **Local-first** tab data stays in Chrome; Bunny Fonts and DuckDuckGo may receive normal font/icon requests (private/local hostnames are never sent for favicons)
-- **Pure Chrome extension** no server, no Node.js, no npm, no setup beyond loading the extension
+- **Pure Chrome extension** no server, account, or runtime dependency; Vite and TypeScript are development-time tooling only
 
 ---
 
@@ -63,16 +63,41 @@ The agent will walk you through it. Takes about 1 minute.
 git clone https://github.com/qibinlou/chrome-tab-master.git
 ```
 
-**2. Load the Chrome extension**
+**2. Install tooling and build the extension**
+
+```bash
+cd chrome-tab-master
+pnpm install
+pnpm build
+```
+
+**3. Load the Chrome extension**
 
 1. Open Chrome and go to `chrome://extensions`
 2. Enable **Developer mode** (top-right toggle)
 3. Click **Load unpacked**
-4. Navigate to the `extension/` folder inside the cloned repo and select it
+4. Navigate to the `dist/` folder inside the cloned repo and select it
 
-**3. Open Tab Out**
+**4. Open Tab Out**
 
 Open a new tab to use the replacement page, or click Tab Out’s pinned toolbar icon to open the same control page in a normal extension tab.
+
+## Development
+
+The source uses a Vite + TypeScript build and pnpm for development tooling:
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+Load the generated `dist/` directory as an unpacked extension. The production
+output is still a pure, self-contained Chrome extension; the build step is
+needed only to produce that directory from `src/` and `public/`. `pnpm dev` is
+available for browser-based static QA, with the local demo fallback active
+when Chrome extension APIs are unavailable.
 
 ---
 
@@ -96,11 +121,12 @@ Everything runs inside the Chrome extension. There is no backend, account, analy
 
 | What | How |
 |------|-----|
-| Extension | Chrome Manifest V3 |
+| Extension | Chrome Manifest V3, built from `src/` into `dist/` |
 | Storage | `chrome.storage.local` for saved tabs; bounded `chrome.storage.session` cache for screenshots |
 | Visual overview | Real JPEG screenshots from Chrome’s `captureVisibleTab()` API |
 | Toolbar action | Captures the current page, then opens/focuses `index.html?source=action` |
 | Animations | CSS transitions with reduced-motion support |
+| Tooling | Vite, TypeScript, and Vitest (development only) |
 
 ---
 

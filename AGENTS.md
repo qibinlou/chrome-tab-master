@@ -13,18 +13,20 @@ Tab Out is a local-first Chrome Manifest V3 extension that replaces the new-tab 
 - Do not reintroduce domain-grouped cards or bulk hostname-based actions.
 - The product is inspired by the spatial overview of Safari’s tab exposure, not by the supplied screenshot’s colors, typography, composition, or macOS styling.
 - Preserve direct tab actions: focus, close, save for later, active-state indication, duplicate indication, search, keyboard navigation, and Capture all.
-- The codebase is a pure extension: no backend, account, analytics, package manager, build step, or server is required in production.
+- The codebase is a pure extension: no backend, account, analytics, or server is required in production. Vite, TypeScript, and Vitest are development-time tooling used to produce the unpacked extension.
 
 This is a repository operating guide for coding agents, not an end-user setup tutorial.
 
 ## Architecture
 
-- extension/manifest.json — Manifest V3 metadata, screenshot host access, CSP, new-tab override, and service worker.
-- extension/index.html — static app shell.
-- extension/app.js — tab/window query, safe DOM rendering, screenshot preview state, tab actions, saved-tab storage, keyboard behavior, demo fallback, and icon handling.
-- extension/style.css — Linear-inspired dark UI, responsive layout, interaction states, and reduced-motion handling.
-- extension/background.js — toolbar badge count, preview capture/cache lifecycle, Capture all, and control-page opening.
-- extension/icons/ — packaged extension icons.
+- index.html — Vite app shell.
+- src/app/main.ts — tab/window query, safe DOM rendering, screenshot preview state, tab actions, saved-tab storage, keyboard behavior, demo fallback, and icon handling.
+- src/app/style.css — Linear-inspired dark UI, responsive layout, interaction states, and reduced-motion handling.
+- src/background.ts — toolbar badge count, preview capture/cache lifecycle, Capture all, and control-page opening.
+- src/lib/ — pure URL, saved-tab, preview, tab-grouping, and time helpers.
+- public/manifest.json and public/icons/ — packaged extension metadata and icons.
+- vite.config.ts — emits the app and self-contained `background.js` entry into `dist/`.
+- tests/ — Vitest unit tests for pure business logic.
 - README.md — user-facing product and loading guide.
 
 Saved tabs use the deferred key in chrome.storage.local. Treat its existing records as untrusted and backwards-compatible data.
@@ -71,23 +73,24 @@ Open tabs and captured previews are sensitive browser data.
 - Keep rendering idempotent: a refresh should reconcile the visible canvas with the current Chrome tab state.
 - Capture the action-clicked tab before opening the control page. Opening a new-tab override first would capture Tab Out instead of the page the user meant to inspect.
 - Exclude browser-internal and Tab Out pages from the visual tab canvas.
-- Preserve the local demo fallback in app.js; it makes static browser QA possible without mocking Chrome APIs.
+- Preserve the local demo fallback in `src/app/main.ts`; it makes static browser QA possible without mocking Chrome APIs.
 - Never let a stale action fail silently. Reconcile state and give concise user feedback.
 - Keep focus states, narrow layouts, empty states, and saved/archive states usable.
 - Update README.md, manifest text, and this guide whenever user-visible behavior, permissions, providers, or privacy boundaries change.
 
 ## Verification
 
-There is no project test runner. For every change:
+For every change:
 
 1. Read git status and preserve unrelated changes.
-2. Run node --check extension/app.js and parse extension/manifest.json.
-3. Use the vercel:agent-browser skill for visual and interaction QA. The local static preview renders demo cards automatically when Chrome APIs are unavailable.
-4. Start the preview with /bin/zsh -lic 'python3 -m http.server 4173 --directory extension'.
-5. Run agent-browser open http://127.0.0.1:4173/, wait for network idle, inspect a snapshot, and capture a full screenshot.
-6. Exercise search, card focus, save-and-close, saved rail, archive, keyboard navigation, and narrow/wide viewport behavior in the demo. Static demo cards intentionally show the unavailable-preview state because Chrome capture APIs are absent.
-7. Load extension/ with a disposable extension browser, visit at least two visibly different web pages, then open Tab Out and verify their data-image screenshots render. Exercise Capture all, inspect progress, and verify the original active tab is restored.
-8. Verify `chrome.action.onClicked` opens or focuses the `?source=action` control-page URL after the source tab is captured. Check for console errors, CSP violations, unexpected third-party requests, and private-host favicon leakage before claiming completion.
+2. Run `pnpm typecheck`, `pnpm test`, and `pnpm build`.
+3. Parse `dist/manifest.json` and verify every manifest-referenced file exists in `dist/`.
+4. Use the vercel:agent-browser skill for visual and interaction QA. The local Vite preview renders demo cards automatically when Chrome APIs are unavailable.
+5. Start the preview with `/bin/zsh -lic 'pnpm dev --host 127.0.0.1'`.
+6. Run agent-browser open http://127.0.0.1:5173/, wait for network idle, inspect a snapshot, and capture a full screenshot.
+7. Exercise search, card focus, save-and-close, saved rail, archive, keyboard navigation, and narrow/wide viewport behavior in the demo. Static demo cards intentionally show the unavailable-preview state because Chrome capture APIs are absent.
+8. Load `dist/` with a disposable extension browser, visit at least two visibly different web pages, then open Tab Out and verify their data-image screenshots render. Exercise Capture all, inspect progress, and verify the original active tab is restored.
+9. Verify `chrome.action.onClicked` opens or focuses the `?source=action` control-page URL after the source tab is captured. Check for console errors, CSP violations, unexpected third-party requests, and private-host favicon leakage before claiming completion.
 
 ## Workflow
 

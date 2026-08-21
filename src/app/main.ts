@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { displayDomain, faviconUrlFor, MAX_SAVED_TITLE_LENGTH, parseAllowedTabUrl } from '../lib/url';
 import { makeSavedId, normalizeSavedTab, type SavedTab } from '../lib/saved-tabs';
 import { normalizePreviewStore, type PreviewStore } from '../lib/previews';
@@ -15,19 +14,39 @@ const HAS_EXTENSION_APIS = typeof chrome !== 'undefined' && !!chrome.tabs && !!c
 const DEMO_MODE = !HAS_EXTENSION_APIS;
 const REFRESH_DEBOUNCE_MS = 120;
 
-const state = {
-  tabs: [] as NormalizedTab[],
-  saved: [] as SavedTab[],
+interface CaptureProgress {
+  active?: boolean;
+  completed?: number;
+  captured?: number;
+  total?: number;
+  finishedAt?: number;
+}
+
+interface AppState {
+  tabs: NormalizedTab[];
+  saved: SavedTab[];
+  currentWindowId: number | null;
+  query: string;
+  savedOpen: boolean;
+  archiveOpen: boolean;
+  demoSaved: SavedTab[];
+  previews: PreviewStore;
+  captureProgress: CaptureProgress | null;
+}
+
+const state: AppState = {
+  tabs: [],
+  saved: [],
   currentWindowId: null,
   query: '',
   savedOpen: false,
   archiveOpen: false,
   demoSaved: [],
-  previews: {} as PreviewStore,
+  previews: {},
   captureProgress: null,
 };
 
-const DEMO_TABS = [
+const DEMO_TABS: NormalizedTab[] = [
   { id: 101, windowId: 1, index: 0, active: false, url: 'https://linear.app/acme/issue/ENG-182', title: 'ENG-182 Polish workspace navigation · Linear' },
   { id: 102, windowId: 1, index: 1, active: true, url: 'https://www.figma.com/design/tab-out/overview', title: 'Tab Out visual overview · Figma' },
   { id: 103, windowId: 1, index: 2, active: false, url: 'https://vercel.com/acme/tab-out/deployments', title: 'Deployments – Tab Out · Vercel' },
@@ -40,17 +59,17 @@ const DEMO_TABS = [
   { id: 302, windowId: 3, index: 1, active: false, url: 'https://github.com/zarazhangrui/tab-out/pull/42', title: 'feat: visual tab canvas · Pull Request #42' },
 ];
 
-function initialFor(tab) {
+function initialFor(tab: Pick<NormalizedTab, 'url'>): string {
   return displayDomain(tab.url).charAt(0).toUpperCase() || '•';
 }
 
-function previewForTab(tab) {
+function previewForTab(tab: Pick<NormalizedTab, 'id' | 'url'>): PreviewStore[string] | null {
   const preview = state.previews[String(tab.id)];
   return preview && preview.url === tab.url ? preview : null;
 }
 
-function createSvgIcon(name) {
-  const paths = {
+function createSvgIcon(name: string): SVGSVGElement {
+  const paths: Record<string, string> = {
     search: 'm21 21-4.35-4.35m1.35-5.15a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0Z',
     bookmark: 'M17.5 3.5H6.5a1 1 0 0 0-1 1v16l6.5-3.5 6.5 3.5v-16a1 1 0 0 0-1-1Z',
     refresh: 'M20 11a8 8 0 0 0-14.9-4M4 5v4h4m-4 4a8 8 0 0 0 14.9 4M20 19v-4h-4',
@@ -76,13 +95,13 @@ function createSvgIcon(name) {
   return svg;
 }
 
-function hydrateIcons(root = document) {
-  root.querySelectorAll('[data-icon]').forEach(element => {
-    if (element.childElementCount === 0) element.appendChild(createSvgIcon(element.dataset.icon));
+function hydrateIcons(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLElement>('[data-icon]').forEach(element => {
+    if (element.childElementCount === 0) element.appendChild(createSvgIcon(element.dataset.icon || ''));
   });
 }
 
-function appendText(parent, className, value, tagName = 'span') {
+function appendText(parent: Element, className: string, value: unknown, tagName = 'span'): HTMLElement {
   const element = document.createElement(tagName);
   if (className) element.className = className;
   element.textContent = value == null ? '' : String(value);
@@ -90,7 +109,16 @@ function appendText(parent, className, value, tagName = 'span') {
   return element;
 }
 
-function createActionButton(options) {
+interface ActionButtonOptions {
+  action: string;
+  label: string;
+  icon: string;
+  className?: string;
+  tabId?: number;
+  savedId?: string;
+}
+
+function createActionButton(options: ActionButtonOptions): HTMLButtonElement {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = options.className || 'card-action';
@@ -103,7 +131,7 @@ function createActionButton(options) {
   return button;
 }
 
-function createSiteMark(tab, className) {
+function createSiteMark(tab: Pick<NormalizedTab, 'url'>, className?: string): HTMLSpanElement {
   const mark = document.createElement('span');
   mark.className = className || 'site-mark';
   appendText(mark, 'site-monogram', initialFor(tab));
@@ -122,18 +150,18 @@ function createSiteMark(tab, className) {
   return mark;
 }
 
-function isTabOutPage(tab) {
+function isTabOutPage(tab: Pick<chrome.tabs.Tab, 'url'>): boolean {
   return HAS_EXTENSION_APIS && typeof tab.url === 'string' && tab.url.startsWith(chrome.runtime.getURL('index.html'));
 }
 
-async function readSavedTabs() {
+async function readSavedTabs(): Promise<SavedTab[]> {
   if (DEMO_MODE) return state.demoSaved.map(item => ({ ...item }));
   const result = await chrome.storage.local.get('deferred');
   const deferred = Array.isArray(result.deferred) ? result.deferred : [];
-  return deferred.map(normalizeSavedTab).filter(Boolean);
+  return deferred.map(value => normalizeSavedTab(value)).filter((item): item is SavedTab => item !== null);
 }
 
-async function writeSavedTabs(items) {
+async function writeSavedTabs(items: SavedTab[]): Promise<void> {
   if (DEMO_MODE) {
     state.demoSaved = items.map(item => ({ ...item }));
     return;
@@ -141,7 +169,7 @@ async function writeSavedTabs(items) {
   await chrome.storage.local.set({ deferred: items });
 }
 
-async function saveForLater(tab) {
+async function saveForLater(tab: NormalizedTab): Promise<boolean> {
   const parsed = parseAllowedTabUrl(tab && tab.url);
   if (!parsed) throw new Error('Unsupported tab URL');
   const saved = await readSavedTabs();
@@ -160,14 +188,14 @@ async function saveForLater(tab) {
   return true;
 }
 
-async function updateSavedTab(savedId, updates) {
+async function updateSavedTab(savedId: string | undefined, updates: Partial<SavedTab>): Promise<void> {
   const saved = await readSavedTabs();
   const next = saved.map(item => item.id === String(savedId) ? { ...item, ...updates } : item);
   await writeSavedTabs(next);
   state.saved = next;
 }
 
-async function loadDashboard() {
+async function loadDashboard(): Promise<void> {
   if (DEMO_MODE) {
     state.tabs = DEMO_TABS.map(tab => ({ ...tab }));
     state.currentWindowId = 1;
@@ -182,14 +210,16 @@ async function loadDashboard() {
     readSavedTabs(),
     chrome.storage.session.get(['tabPreviews', 'previewCaptureProgress']),
   ]);
-  state.tabs = results[0].map(tab => normalizeTab(tab, chrome.runtime.getURL('index.html'))).filter(Boolean);
-  state.currentWindowId = results[1].id;
+  state.tabs = results[0]
+    .map(tab => normalizeTab(tab, chrome.runtime.getURL('index.html')))
+    .filter((tab): tab is NormalizedTab => tab !== null);
+  state.currentWindowId = results[1].id ?? null;
   state.saved = results[2];
   state.previews = normalizePreviewStore(results[3].tabPreviews);
   state.captureProgress = results[3].previewCaptureProgress || null;
 }
 
-function createPreview(tab) {
+function createPreview(tab: NormalizedTab): HTMLDivElement {
   const preview = document.createElement('div');
   preview.className = 'tab-preview';
   const captured = previewForTab(tab);
@@ -219,7 +249,7 @@ function createPreview(tab) {
   return preview;
 }
 
-function createTabCard(tab, counts, cardIndex, animate) {
+function createTabCard(tab: NormalizedTab, counts: Map<string, number>, cardIndex: number, animate: boolean): HTMLElement {
   const card = document.createElement('article');
   card.className = 'tab-card';
   if (tab.active) card.classList.add('is-active');
@@ -272,7 +302,12 @@ function createTabCard(tab, counts, cardIndex, animate) {
   return card;
 }
 
-function createWindowSection(group, counts, cardOffset, animate) {
+function createWindowSection(
+  group: ReturnType<typeof visibleWindowGroups>[number],
+  counts: Map<string, number>,
+  cardOffset: number,
+  animate: boolean,
+): HTMLElement {
   const section = document.createElement('section');
   section.className = 'window-section';
   const header = document.createElement('div');
@@ -298,11 +333,21 @@ function createWindowSection(group, counts, cardOffset, animate) {
   return section;
 }
 
-function renderOverview(options = {}) {
+interface RenderOptions {
+  animate?: boolean;
+}
+
+function getElement<T extends HTMLElement>(id: string): T {
+  const element = document.getElementById(id);
+  if (!element) throw new Error('Missing element: ' + id);
+  return element as T;
+}
+
+function renderOverview(options: RenderOptions = {}): void {
   const animate = options.animate === true;
   const groups = visibleWindowGroups(state.tabs, state.currentWindowId, state.query);
-  const counts = duplicateCounts();
-  const windowList = document.getElementById('windowList');
+  const counts = duplicateCounts(state.tabs);
+  const windowList = getElement<HTMLDivElement>('windowList');
   windowList.replaceChildren();
   let cardOffset = 0;
   groups.forEach(group => {
@@ -312,26 +357,26 @@ function renderOverview(options = {}) {
   const visibleCount = groups.reduce((total, group) => total + group.tabs.length, 0);
   const windowCount = new Set(state.tabs.map(tab => tab.windowId)).size;
   const hasQuery = Boolean(state.query.trim());
-  document.getElementById('emptyState').hidden = groups.length > 0;
-  document.getElementById('emptyTitle').textContent = hasQuery ? 'No tabs match that view.' : 'Your workspace is clear.';
-  document.getElementById('emptyCopy').textContent = hasQuery
+  getElement<HTMLElement>('emptyState').hidden = groups.length > 0;
+  getElement<HTMLElement>('emptyTitle').textContent = hasQuery ? 'No tabs match that view.' : 'Your workspace is clear.';
+  getElement<HTMLElement>('emptyCopy').textContent = hasQuery
     ? 'Try a different search, or clear the current filter.'
     : 'Open a new tab to start a fresh workspace.';
-  document.getElementById('emptyClear').hidden = !hasQuery;
-  document.getElementById('windowSummary').textContent = String(windowCount) + ' WINDOW' + (windowCount === 1 ? '' : 'S') + ' · ' + String(state.tabs.length) + ' TAB' + (state.tabs.length === 1 ? '' : 'S');
-  document.getElementById('overviewMeta').textContent = hasQuery
+  getElement<HTMLElement>('emptyClear').hidden = !hasQuery;
+  getElement<HTMLElement>('windowSummary').textContent = String(windowCount) + ' WINDOW' + (windowCount === 1 ? '' : 'S') + ' · ' + String(state.tabs.length) + ' TAB' + (state.tabs.length === 1 ? '' : 'S');
+  getElement<HTMLElement>('overviewMeta').textContent = hasQuery
     ? String(visibleCount) + ' result' + (visibleCount === 1 ? '' : 's') + ' across your workspace.'
     : 'A visual map of your open workspaces. Click a card to switch.';
-  document.getElementById('headerStatus').textContent = hasQuery ? 'Filtered view' : 'Visual workspace';
-  document.getElementById('footerStatus').textContent = hasQuery
+  getElement<HTMLElement>('headerStatus').textContent = hasQuery ? 'Filtered view' : 'Visual workspace';
+  getElement<HTMLElement>('footerStatus').textContent = hasQuery
     ? String(visibleCount) + ' tab' + (visibleCount === 1 ? '' : 's') + ' visible'
     : 'Press / to search';
   renderCaptureStatus();
 }
 
-function renderCaptureStatus() {
-  const button = document.querySelector('[data-action="capture-previews"]');
-  const label = button?.querySelector('[data-capture-label]');
+function renderCaptureStatus(): void {
+  const button = document.querySelector<HTMLButtonElement>('[data-action="capture-previews"]');
+  const label = button?.querySelector<HTMLElement>('[data-capture-label]');
   if (!button || !label) return;
   const progress = state.captureProgress;
   if (progress?.active) {
@@ -343,7 +388,7 @@ function renderCaptureStatus() {
   label.textContent = 'Capture all';
 }
 
-function createSavedItem(item, archived) {
+function createSavedItem(item: SavedTab, archived: boolean): HTMLElement | DocumentFragment {
   const parsed = parseAllowedTabUrl(item.url);
   if (!parsed) return document.createDocumentFragment();
   const row = document.createElement('article');
@@ -375,41 +420,43 @@ function createSavedItem(item, archived) {
   return row;
 }
 
-function renderSavedRail() {
+function renderSavedRail(): void {
   const active = state.saved.filter(item => !item.dismissed && !item.completed);
   const archived = state.saved.filter(item => !item.dismissed && item.completed);
-  document.getElementById('savedList').replaceChildren(...active.map(item => createSavedItem(item, false)));
-  document.getElementById('savedEmpty').hidden = active.length > 0;
-  document.getElementById('savedCount').textContent = String(active.length);
-  document.getElementById('archiveSection').hidden = archived.length === 0;
-  document.getElementById('archiveCount').textContent = '(' + String(archived.length) + ')';
-  document.getElementById('archiveList').hidden = !state.archiveOpen;
-  document.getElementById('archiveList').replaceChildren(...archived.map(item => createSavedItem(item, true)));
-  const toggle = document.querySelector('[data-action="toggle-archive"]');
+  getElement<HTMLElement>('savedList').replaceChildren(...active.map(item => createSavedItem(item, false)));
+  getElement<HTMLElement>('savedEmpty').hidden = active.length > 0;
+  getElement<HTMLElement>('savedCount').textContent = String(active.length);
+  getElement<HTMLElement>('archiveSection').hidden = archived.length === 0;
+  getElement<HTMLElement>('archiveCount').textContent = '(' + String(archived.length) + ')';
+  getElement<HTMLElement>('archiveList').hidden = !state.archiveOpen;
+  getElement<HTMLElement>('archiveList').replaceChildren(...archived.map(item => createSavedItem(item, true)));
+  const toggle = document.querySelector<HTMLElement>('[data-action="toggle-archive"]');
   if (toggle) toggle.setAttribute('aria-expanded', String(state.archiveOpen));
 }
 
-function setSavedRail(open) {
+function setSavedRail(open: boolean): void {
   state.savedOpen = open;
   document.body.classList.toggle('saved-rail-open', open);
-  document.getElementById('savedRail').setAttribute('aria-hidden', String(!open));
-  const trigger = document.querySelector('[data-action="open-saved"]');
+  getElement<HTMLElement>('savedRail').setAttribute('aria-hidden', String(!open));
+  const trigger = document.querySelector<HTMLElement>('[data-action="open-saved"]');
   if (trigger) trigger.setAttribute('aria-expanded', String(open));
 }
 
-function showToast(message) {
-  const toast = document.getElementById('toast');
-  document.getElementById('toastText').textContent = message;
+let toastTimer: number | undefined;
+
+function showToast(message: string): void {
+  const toast = getElement<HTMLElement>('toast');
+  getElement<HTMLElement>('toastText').textContent = message;
   toast.classList.add('is-visible');
-  window.clearTimeout(showToast.timeout);
-  showToast.timeout = window.setTimeout(() => toast.classList.remove('is-visible'), 2200);
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toast.classList.remove('is-visible'), 2200);
 }
 
-function pause(milliseconds) {
+function pause(milliseconds: number): Promise<void> {
   return new Promise(resolve => window.setTimeout(resolve, milliseconds));
 }
 
-async function focusTab(tabId) {
+async function focusTab(tabId: string | undefined): Promise<void> {
   const id = Number(tabId);
   if (!Number.isInteger(id)) return;
   if (DEMO_MODE) {
@@ -429,7 +476,7 @@ async function focusTab(tabId) {
   }
 }
 
-async function closeTab(tabId, card, message) {
+async function closeTab(tabId: string | undefined, card: Element | null, message?: string): Promise<void> {
   const id = Number(tabId);
   if (!Number.isInteger(id)) return;
   card?.classList.add('is-leaving');
@@ -452,7 +499,7 @@ async function closeTab(tabId, card, message) {
   }
 }
 
-async function saveAndClose(tabId, card) {
+async function saveAndClose(tabId: string | undefined, card: Element | null): Promise<void> {
   const tab = state.tabs.find(item => item.id === Number(tabId));
   if (!tab) return;
   try {
@@ -464,8 +511,8 @@ async function saveAndClose(tabId, card) {
   }
 }
 
-async function refreshDashboard(options = {}) {
-  const refreshButton = document.querySelector('[data-action="refresh"]');
+async function refreshDashboard(options: RenderOptions = {}): Promise<void> {
+  const refreshButton = document.querySelector<HTMLElement>('[data-action="refresh"]');
   refreshButton?.classList.add('is-refreshing');
   try {
     await loadDashboard();
@@ -478,12 +525,12 @@ async function refreshDashboard(options = {}) {
   }
 }
 
-async function captureAllPreviews() {
+async function captureAllPreviews(): Promise<void> {
   if (DEMO_MODE) {
     showToast('Live previews are available in the installed extension');
     return;
   }
-  const button = document.querySelector('[data-action="capture-previews"]');
+  const button = document.querySelector<HTMLButtonElement>('[data-action="capture-previews"]');
   button?.setAttribute('disabled', '');
   try {
     const result = await chrome.runtime.sendMessage({ type: 'capture-all-previews' });
@@ -495,26 +542,28 @@ async function captureAllPreviews() {
   }
 }
 
-function focusRelativeCard(delta) {
-  const cards = [...document.querySelectorAll('.tab-card-main')];
+function focusRelativeCard(delta: number): void {
+  const cards = [...document.querySelectorAll<HTMLButtonElement>('.tab-card-main')];
   if (!cards.length) return;
-  const current = cards.indexOf(document.activeElement);
+  const current = cards.indexOf(document.activeElement as HTMLButtonElement);
   const next = current === -1 ? 0 : (current + delta + cards.length) % cards.length;
   cards[next].focus({ preventScroll: false });
 }
 
-function isTypingTarget(target) {
-  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
+function isTypingTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLElement && target.isContentEditable);
 }
 
-let refreshTimer;
-function scheduleRefresh() {
+let refreshTimer: number | undefined;
+function scheduleRefresh(): void {
   window.clearTimeout(refreshTimer);
   refreshTimer = window.setTimeout(() => refreshDashboard(), REFRESH_DEBOUNCE_MS);
 }
 
 document.addEventListener('click', async event => {
-  const element = event.target.closest('[data-action]');
+  if (!(event.target instanceof Element)) return;
+  const element = event.target.closest<HTMLElement>('[data-action]');
   if (!element) return;
   const action = element.dataset.action;
   const card = element.closest('.tab-card');
@@ -537,7 +586,7 @@ document.addEventListener('click', async event => {
   if (action === 'capture-previews') await captureAllPreviews();
   if (action === 'clear-search') {
     state.query = '';
-    const search = document.getElementById('tabSearch');
+    const search = getElement<HTMLInputElement>('tabSearch');
     search.value = '';
     renderOverview();
     search.focus();
@@ -558,13 +607,13 @@ document.addEventListener('click', async event => {
   }
 });
 
-document.getElementById('tabSearch').addEventListener('input', event => {
-  state.query = event.target.value;
+getElement<HTMLInputElement>('tabSearch').addEventListener('input', event => {
+  state.query = (event.currentTarget as HTMLInputElement).value;
   renderOverview();
 });
 
 document.addEventListener('keydown', event => {
-  const search = document.getElementById('tabSearch');
+  const search = getElement<HTMLInputElement>('tabSearch');
   const typing = isTypingTarget(event.target);
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();

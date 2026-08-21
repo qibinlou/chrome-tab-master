@@ -1,10 +1,10 @@
-// @ts-nocheck
 import {
   blobForDataUrl,
   dataUrlForBlob,
   isPreviewableTab as isPreviewableTabPure,
   isTabOutUrl as isTabOutUrlPure,
   prunePreviews,
+  type Preview,
 } from './lib/previews';
 
 /*
@@ -22,33 +22,35 @@ const PREVIEW_BYTE_BUDGET = 8_200_000;
 const CAPTURE_INTERVAL_MS = 560;
 const CONTROL_PAGE_URL = chrome.runtime.getURL('index.html');
 
-function isTabOutUrl(url) {
+function isTabOutUrl(url: unknown): boolean {
   return isTabOutUrlPure(url, CONTROL_PAGE_URL);
 }
 
-function isPreviewableTab(tab) {
+function isPreviewableTab(tab: chrome.tabs.Tab | null | undefined): boolean {
   return isPreviewableTabPure(tab, CONTROL_PAGE_URL);
 }
 
-const captureTimers = new Map();
-let captureQueue = Promise.resolve();
+const captureTimers = new Map<number, ReturnType<typeof setTimeout>>();
+let captureQueue: Promise<boolean> = Promise.resolve(true);
 let lastCaptureAt = 0;
 let batchCaptureRunning = false;
 
-function delay(milliseconds) {
+function delay(milliseconds: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
-function previewStoreFrom(result) {
+function previewStoreFrom(result: { [key: string]: unknown }): Record<string, Preview> {
   const previews = result && result[PREVIEW_STORE_KEY];
-  return previews && typeof previews === 'object' && !Array.isArray(previews) ? previews : {};
+  return previews && typeof previews === 'object' && !Array.isArray(previews)
+    ? previews as Record<string, Preview>
+    : {};
 }
 
 async function readPreviewStore() {
   return previewStoreFrom(await chrome.storage.session.get(PREVIEW_STORE_KEY));
 }
 
-async function resizeCapture(dataUrl) {
+async function resizeCapture(dataUrl: string): Promise<string> {
   try {
     const source = blobForDataUrl(dataUrl);
     const bitmap = await createImageBitmap(source);
@@ -57,6 +59,7 @@ async function resizeCapture(dataUrl) {
     const height = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext('2d', { alpha: false });
+    if (!context) throw new Error('Unable to create capture canvas context');
     context.drawImage(bitmap, 0, 0, width, height);
     bitmap.close();
     return dataUrlForBlob(await canvas.convertToBlob({ type: 'image/jpeg', quality: PREVIEW_QUALITY }));
@@ -71,21 +74,21 @@ async function reserveCaptureSlot() {
   lastCaptureAt = Date.now();
 }
 
-function enqueueCapture(tabId, windowId) {
+function enqueueCapture(tabId: number, windowId: number): Promise<boolean> {
   captureQueue = captureQueue
-    .catch(() => undefined)
+    .catch(() => false)
     .then(() => capturePreview(tabId, windowId));
   return captureQueue;
 }
 
-async function capturePreview(tabId, windowId) {
-  let tab;
+async function capturePreview(tabId: number, windowId: number): Promise<boolean> {
+  let tab: chrome.tabs.Tab;
   try {
     tab = await chrome.tabs.get(tabId);
   } catch {
     return false;
   }
-  if (!tab.active || !isPreviewableTab(tab)) return false;
+  if (!tab.active || typeof tab.url !== 'string' || !isPreviewableTab(tab)) return false;
 
   await reserveCaptureSlot();
   let capture;
@@ -115,7 +118,7 @@ async function capturePreview(tabId, windowId) {
   return true;
 }
 
-function schedulePreviewCapture(tabId, windowId, wait = 520) {
+function schedulePreviewCapture(tabId: number, windowId: number, wait = 520): void {
   if (batchCaptureRunning || !Number.isInteger(tabId) || !Number.isInteger(windowId)) return;
   const existing = captureTimers.get(tabId);
   if (existing) clearTimeout(existing);
@@ -125,28 +128,43 @@ function schedulePreviewCapture(tabId, windowId, wait = 520) {
   }, wait));
 }
 
-async function removePreview(tabId) {
+async function removePreview(tabId: number): Promise<void> {
   const previews = await readPreviewStore();
   if (!Object.hasOwn(previews, String(tabId))) return;
   delete previews[String(tabId)];
   await chrome.storage.session.set({ [PREVIEW_STORE_KEY]: previews });
 }
 
-async function captureActiveTabs() {
-  const activeTabs = await chrome.tabs.query({ active: true });
-  await Promise.all(activeTabs.filter(isPreviewableTab).map(tab => enqueueCapture(tab.id, tab.windowId)));
+type CapturableTab = chrome.tabs.Tab & { id: number; windowId: number };
+
+function hasTabIdentity(tab: chrome.tabs.Tab): tab is CapturableTab {
+  return Number.isInteger(tab.id) && Number.isInteger(tab.windowId);
 }
 
-async function setCaptureProgress(progress) {
+async function captureActiveTabs(): Promise<void> {
+  const activeTabs = await chrome.tabs.query({ active: true });
+  const targets = activeTabs.filter((tab): tab is CapturableTab => isPreviewableTab(tab) && hasTabIdentity(tab));
+  await Promise.all(targets.map(tab => enqueueCapture(tab.id, tab.windowId)));
+}
+
+interface CaptureProgress {
+  active: boolean;
+  completed: number;
+  captured: number;
+  total: number;
+  finishedAt?: number;
+}
+
+async function setCaptureProgress(progress: CaptureProgress): Promise<void> {
   await chrome.storage.session.set({ [PREVIEW_PROGRESS_KEY]: progress });
 }
 
-async function captureAllPreviews() {
+async function captureAllPreviews(): Promise<{ alreadyRunning: true } | { completed: number; captured: number; total: number }> {
   if (batchCaptureRunning) return { alreadyRunning: true };
   batchCaptureRunning = true;
   const allTabs = await chrome.tabs.query({});
-  const targets = allTabs.filter(isPreviewableTab);
-  const activeTabs = allTabs.filter(tab => tab.active && Number.isInteger(tab.id));
+  const targets = allTabs.filter((tab): tab is CapturableTab => isPreviewableTab(tab) && hasTabIdentity(tab));
+  const activeTabs = allTabs.filter((tab): tab is CapturableTab => tab.active === true && hasTabIdentity(tab));
   let completed = 0;
   let captured = 0;
 
@@ -171,11 +189,11 @@ async function captureAllPreviews() {
   return { completed, captured, total: targets.length };
 }
 
-async function openControlPage(windowId) {
+async function openControlPage(windowId: number | undefined): Promise<chrome.tabs.Tab | undefined> {
   const controlUrl = chrome.runtime.getURL('index.html?source=action');
   const tabs = await chrome.tabs.query({});
   const existing = tabs.find(tab => tab.url === controlUrl);
-  if (existing && Number.isInteger(existing.id)) {
+  if (existing && hasTabIdentity(existing)) {
     await chrome.windows.update(existing.windowId, { focused: true });
     await chrome.tabs.update(existing.id, { active: true });
     return existing;
@@ -201,7 +219,9 @@ async function updateBadge() {
 }
 
 chrome.action.onClicked.addListener(tab => {
-  const capture = isPreviewableTab(tab) ? enqueueCapture(tab.id, tab.windowId) : Promise.resolve();
+  const capture = isPreviewableTab(tab) && hasTabIdentity(tab)
+    ? enqueueCapture(tab.id, tab.windowId)
+    : Promise.resolve(false);
   capture.finally(() => openControlPage(tab && tab.windowId).catch(() => undefined));
 });
 
@@ -242,7 +262,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.windows.onFocusChanged.addListener(windowId => {
   if (windowId === chrome.windows.WINDOW_ID_NONE) return;
   chrome.tabs.query({ active: true, windowId }).then(([tab]) => {
-    if (tab) schedulePreviewCapture(tab.id, tab.windowId, 360);
+    if (tab && hasTabIdentity(tab)) schedulePreviewCapture(tab.id, tab.windowId, 360);
   }).catch(() => undefined);
 });
 

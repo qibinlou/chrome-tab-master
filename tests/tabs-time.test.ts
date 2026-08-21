@@ -15,6 +15,9 @@ describe('timeAgo', () => {
     expect(timeAgo(new Date(now + 1000).toISOString(), now)).toBe('just now');
     expect(timeAgo('bad timestamp', now)).toBe('just now');
   });
+  it('accepts numeric epoch timestamps', () => {
+    expect(timeAgo(now - 3_600_000, now)).toBe('1h ago');
+  });
 });
 
 describe('tab normalization and grouping', () => {

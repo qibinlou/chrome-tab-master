@@ -1,5 +1,5 @@
-export function timeAgo(value: unknown, now = Date.now()): string {
-  const elapsed = now - new Date(String(value)).getTime();
+export function timeAgo(value: number | string, now = Date.now()): string {
+  const elapsed = now - new Date(value).getTime();
   if (!Number.isFinite(elapsed) || elapsed < 0) return 'just now';
   const minutes = Math.floor(elapsed / 60000);
   if (minutes < 1) return 'just now';
